@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="app-token" content="__APP_TOKEN__">
+<meta name="theme-color" content="#1f6b4f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon.png">
+<title>LAND3LAB 자동 발행</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">L3</span><div><b>LAND3LAB 자동 발행</b><small>서울 재개발 동네 이야기 · 네이버 블로그 + 인스타그램 · <span id="appVer"></span></small></div></div>
+  <nav id="tabs">
+    <button data-tab="dash" class="on">대시보드</button>
+    <button data-tab="start">예약 · 준비</button>
+    <button data-tab="sched">예약 목록</button>
+    <button data-tab="edit">원고 편집</button>
+    <button data-tab="settings">연결 설정</button>
+    <button data-tab="logs">기록</button>
+  </nav>
+  <div class="run">
+    <span id="runState" class="pill">멈춤</span>
+    <button id="runBtn" class="primary">자동 발행 시작</button>
+  </div>
+</header>
+
+<div id="syncBar" class="sync-bar"></div>
+<div id="remoteNote" class="remote-note hidden">휴대폰으로 PC 프로그램을 조종하는 중 · 발행은 PC가 켜져 있어야 진행됩니다</div>
+<div id="banner" class="banner hidden"></div>
+<div id="toast" class="toast hidden"></div>
+<div id="errbox" class="errbox hidden"><div><b>오류</b> <span id="errText"></span></div><button class="small ghost" id="errClose">닫기</button></div>
+
+<main>
+  <!-- 대시보드 -->
+  <section id="tab-dash" class="tab on">
+    <div id="alerts"></div>
+    <div class="cards" id="cards"></div>
+    <div class="panel upcoming" id="upcoming"></div>
+    <div class="panel">
+      <div class="panel-head">
+        <div class="head-left"><h2>동네별 발행 현황</h2>
+          <div class="seg" id="gridVersion"></div></div>
+        <div class="tools">
+          <input id="filter" placeholder="동네·구 검색">
+          <select id="statusFilter">
+            <option value="">전체 상태</option>
+            <option value="scheduled">예약</option>
+            <option value="done">완료</option>
+            <option value="failed">실패</option>
+            <option value="waiting">대기</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table id="grid">
+          <thead><tr><th>번호</th><th>구 · 동</th><th>네이버 블로그</th><th>인스타그램</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p id="emptyHint" class="empty hidden">아직 원고가 없습니다. <a href="#" data-goto="start">예약 · 준비</a>에서 원고를 가져오세요.</p>
+    </div>
+  </section>
+
+  <!-- 발행 준비 -->
+  <section id="tab-start" class="tab">
+    <ol class="steps">
+      <li class="step pc-only" id="st-import">
+        <h3>원고 확인</h3>
+        <p id="postStat">원고 3가지 버전(기존형·개발 분석형·이름 이야기형)이 프로그램에 들어 있습니다. 새 원고가 생기면 ZIP·폴더·JSON·CSV 경로를 넣어 추가하세요. 직접 고친 원고는 덮어쓰지 않습니다.</p>
+        <div class="row">
+          <input id="importPath" placeholder="예: C:\Users\내이름\Downloads\Seoul50_Two_Styles_200_Posts.zip">
+          <select id="importVersion">
+            <option value="">버전 자동 판별</option>
+            <option value="v1">① 기존형으로</option>
+            <option value="v2">② 개발 분석형으로</option>
+            <option value="v3">③ 이름 이야기형으로</option>
+          </select>
+          <button data-act="import">가져오기</button>
+        </div>
+        <p class="hint">폴더 경로는 탐색기 주소창을 클릭하고 Ctrl+C로 복사하면 됩니다.</p>
+      </li>
+      <li class="step pc-only" id="st-images">
+        <h3>사진 폴더 연결</h3>
+        <p><b>서울50동네_이미지150장</b> 압축을 푼 폴더 하나만 넣으세요. 블로그는 <code>01_강의용_가로</code>, 인스타는 <code>02_인스타_정사각형_1x1</code> 폴더에서 자동으로 찾습니다.</p>
+        <label>사진 폴더 경로<input id="imgRoot" data-cfg="images.root" placeholder="예: C:\Users\내이름\Downloads\서울50동네_이미지150장_전체최종본"></label>
+        <div class="row"><button data-act="saveImages">폴더 연결</button><span id="imgStat" class="muted"></span></div>
+        <p class="hint" id="imgDirs"></p>
+      </li>
+      <li class="step pc-only" id="st-login">
+        <h3>네이버 로그인</h3>
+        <p>열린 창에서 <b id="blogIdLabel">ktma9028</b> 계정으로 로그인한 뒤 창을 닫으세요. 로그인은 이 PC에 저장됩니다. 비밀번호는 프로그램에 저장하지 않습니다.</p>
+        <div class="row wrap"><button data-act="naverLogin">네이버 로그인 창 열기</button>
+          <input id="testSeq" type="number" min="1" value="1" class="num"><span class="muted">번</span>
+          <select id="testVersion"></select>
+          <button data-act="naverTest" class="ghost">네이버 입력 시험 (발행 안 함)</button></div>
+        <p class="hint">입력 시험은 선택 사항입니다. 예약만 해 두면 시간에 맞춰 바로 발행합니다.</p>
+      </li>
+      <li class="step" id="st-schedule">
+        <h3>버전별 예약</h3>
+        <p>버전마다 별도의 발행 목록입니다. 여러 버전을 함께 예약할 수 있고, 시작 날짜·시각을 버전마다 다르게 정할 수 있습니다.
+          이미 그 버전으로 발행한 원고는 건너뜁니다. 예: ① 기존형 50일을 마친 뒤 ② 개발 분석형 50일을 예약해도 되고, 세 버전을 같은 날부터 시간만 다르게 동시에 예약해도 됩니다.</p>
+        <div class="table-wrap">
+          <table class="plan">
+            <thead><tr><th>버전</th><th>시작 번호</th><th>기간</th><th>시작 날짜</th><th>네이버 시각</th><th>인스타 시각</th><th>현재</th><th>함께 올릴 글</th><th></th></tr></thead>
+            <tbody id="planRows"></tbody>
+          </table>
+        </div>
+        <div class="checks"><span>채널</span>
+          <label class="chk"><input type="checkbox" id="chNaver" checked> 네이버 블로그</label>
+          <label class="chk"><input type="checkbox" id="chInsta"> 인스타그램 <small class="muted">(연결 설정 완료 후 선택)</small></label>
+        </div>
+        <div class="hint" id="schPreview"></div>
+        <div class="row"><button data-act="schedule" class="primary">선택한 버전 예약 저장</button><button data-act="clearSchedule" class="ghost">전체 예약 해제</button></div>
+      </li>
+      <li class="step">
+        <h3>자동 발행 시작</h3>
+        <p>오른쪽 위 <b>[자동 발행 시작]</b>을 누르세요. 예약한 시각에 바로 발행합니다. 발행 목록(채널 × 버전)마다 하루 한 편만 올리고, PC가 꺼져 있다 켜지면 밀린 글을 몰아서 올리지 않고 하루 한 편씩 이어서 올립니다. 오류가 나면 그 발행 목록만 멈추고 다른 버전은 계속 진행합니다.</p>
+        <p class="hint">PC가 절전 모드로 들어가지 않게 하고, 이 프로그램의 검은 창은 닫지 말고 최소화해 두세요.</p>
+      </li>
+    </ol>
+  </section>
+
+  <!-- 예약 목록 -->
+  <section id="tab-sched" class="tab">
+    <div class="panel">
+      <div class="panel-head">
+        <h2>예약 목록 <span id="schedCount" class="muted"></span></h2>
+        <div class="tools">
+          <select id="sfVersion"><option value="">모든 버전</option></select>
+          <select id="sfChannel"><option value="">모든 채널</option><option value="naver">네이버 블로그</option><option value="instagram">인스타그램</option></select>
+          <select id="sfStatus"><option value="">예약 + 실패</option><option value="scheduled">예약만</option><option value="failed">실패·확인 필요만</option></select>
+        </div>
+      </div>
+      <p class="hint">해제하면 '대기'로 돌아가고, 나중에 다시 예약할 수 있습니다. 이미 발행된 글과 발행 기록은 그대로입니다.</p>
+      <div class="track-grid" id="trackGrid"></div>
+      <div class="row wrap bulk">
+        <label class="chk"><input type="checkbox" id="schedAll"> 보이는 예약 모두 선택</label>
+        <button data-act="cancelSelected" class="danger" id="cancelSelBtn" disabled>선택한 예약 해제</button>
+        <button data-act="cancelShown" class="ghost">보이는 예약 모두 해제</button>
+      </div>
+      <div class="table-wrap">
+        <table id="schedTable">
+          <thead><tr><th></th><th>발행 시각</th><th>버전</th><th>채널</th><th>원고</th><th>상태</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p id="schedEmpty" class="empty hidden">예약이 없습니다. <a href="#" data-goto="start">예약 · 준비</a>에서 예약하세요.</p>
+    </div>
+  </section>
+
+  <!-- 원고 편집 -->
+  <section id="tab-edit" class="tab">
+    <div class="edit-layout">
+      <aside class="panel list" id="editList"></aside>
+      <div class="panel editor">
+        <div class="editor-head">
+          <div><h2 id="edTitleHead">원고를 고르세요</h2><span id="edMeta" class="muted"></span></div>
+          <div class="seg" id="edChannel">
+            <button data-ch="naver" class="on">블로그</button><button data-ch="instagram">인스타</button>
+          </div>
+        </div>
+        <div class="seg versions" id="edVersions"></div>
+        <label>제목<input id="edTitle"></label>
+        <label>본문 <span id="edCount" class="muted"></span><textarea id="edBody" rows="18"></textarea></label>
+        <label>태그 (쉼표 또는 # 으로 구분)<input id="edTags"></label>
+        <div class="thumbs" id="edImages"></div>
+        <div class="row wrap">
+          <button data-act="savePost" class="primary">이 버전 원고 저장</button>
+          <span class="muted">버전마다 따로 저장됩니다. 이미 발행한 버전을 고쳐도 다시 올라가지 않습니다.</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 연결 설정 -->
+  <section id="tab-settings" class="tab">
+    <div class="two">
+      <div class="panel">
+        <h2>네이버 블로그</h2>
+        <label>블로그 아이디<input data-cfg="naver.blog_id"></label>
+        <label>카테고리 (블로그에 같은 이름이 있어야 합니다)<input data-cfg="naver.category"></label>
+        <label>공통 태그<input data-cfg="naver.default_tags"></label>
+        <label class="chk"><input type="checkbox" data-cfg="naver.photo_first"> 사진을 본문 앞에 넣기 (제목 → 사진 → 본문)</label>
+        <label class="chk"><input type="checkbox" data-cfg="naver.ai_label"> 사진의 'AI 활용 설정' 켜기 시도 (확인이 안 돼도 발행은 계속)</label>
+        <label class="chk"><input type="checkbox" data-cfg="naver.auto_publish"> 마지막 [발행]까지 자동으로 누르기 (끄면 발행 창에서 직접 누름)</label>
+        <button data-act="saveSettings" class="primary">저장</button>
+      </div>
+      <div class="panel">
+        <h2>인스타그램 (Meta 공식 API)</h2>
+        <p class="hint">Meta 개발자 앱에서 받은 <b>액세스 토큰</b>만 넣고 [저장] → [연결 확인]을 누르면 숫자 계정 ID는 자동으로 채워집니다. 토큰은 30일마다 자동으로 연장합니다.</p>
+        <div class="conn" id="instaConn"></div>
+        <label>액세스 토큰<input data-cfg="instagram.access_token" type="password" autocomplete="off"></label>
+        <div class="row"><button data-act="saveSettings" class="primary">저장</button><button data-act="instaCheck">연결 확인</button></div>
+        <div class="subbox">
+          <b>인스타 사진 올리기</b>
+          <p class="hint">Instagram은 PC의 사진을 직접 받지 않고 인터넷 주소에서 가져갑니다. 아래 버튼을 누르면 사진 폴더의 인스타용(1:1) 사진을 JPEG로 바꿔 Vercel에 올리고, 주소 형식을 자동으로 채웁니다.</p>
+          <label>Vercel 토큰 <a href="https://vercel.com/account/settings/tokens" target="_blank" rel="noopener">토큰 만들기</a><input data-cfg="hosting.vercel_token" type="password" autocomplete="off" placeholder="vercel.com → Account Settings → Tokens에서 만든 토큰"></label>
+          <div class="row wrap"><button data-act="hostSave">토큰 저장</button><button data-act="hostPublish" class="primary">사진 올리고 주소 자동 설정</button><span id="hostStat" class="muted"></span></div>
+        </div>
+        <label>공통 해시태그<input data-cfg="instagram.default_hashtags"></label>
+        <details class="adv">
+          <summary>고급 설정 (보통은 건드릴 필요 없음)</summary>
+          <label>계정 아이디<input data-cfg="instagram.username"></label>
+          <label>Instagram 계정 ID (숫자 · 비워 두면 자동 입력)<input data-cfg="instagram.user_id" inputmode="numeric" placeholder="예: 17841400000000000"></label>
+          <label>API 버전<input data-cfg="instagram.api_version"></label>
+          <label>공개 JPEG 주소 형식 (자동 입력됨)<input data-cfg="instagram.image_url_template" placeholder="https://land3lab-insta.vercel.app/insta/{seq:02d}.jpg"></label>
+          <p class="hint">{seq:02d} 자리에 01, 02… 번호가 들어갑니다. 다른 곳에 직접 올렸다면 그 주소 형식을 넣어도 됩니다.</p>
+        </details>
+        <div class="row"><button data-act="saveSettings" class="primary">저장</button></div>
+      </div>
+    </div>
+    <div class="panel update-panel">
+      <h2>프로그램 업데이트</h2>
+      <div class="mlinks" id="upInfo"></div>
+      <label class="chk"><input type="checkbox" id="upAuto"> 새 버전이 나오면 자동으로 설치 (발행 중이 아닐 때, 6시간마다 확인)</label>
+      <div class="row wrap"><button data-act="updateNow" class="primary">지금 업데이트 확인</button><button data-act="updateAuto">자동 설치 설정 저장</button></div>
+      <p class="hint">예약·발행 기록·로그인·설정은 그대로 유지됩니다. 설치가 끝나면 프로그램이 스스로 다시 켜집니다.</p>
+    </div>
+    <div class="panel mobile-panel" id="mobilePanel">
+      <h2>휴대폰에서 보기</h2>
+      <p class="hint">휴대폰에서 이 대시보드를 열어 예약·해제·현황 확인·원고 수정을 할 수 있습니다. 발행은 계속 이 PC가 하므로 PC와 이 프로그램은 켜져 있어야 합니다. '밖에서도 접속'을 켜면 다른 장소·다른 와이파이·모바일 데이터에서도 열립니다 (Cloudflare 보안 연결, 공유기 설정 불필요).</p>
+      <div class="mobile-grid">
+        <div>
+          <label>휴대폰 PIN (숫자 4~8자리)<input id="mPin" type="password" inputmode="numeric" maxlength="8" autocomplete="new-password" placeholder="처음 켤 때 또는 바꿀 때만 입력"></label>
+          <label class="chk"><input type="checkbox" id="mOn"> 휴대폰 연결 켜기 (같은 와이파이)</label>
+          <label class="chk"><input type="checkbox" id="mNet"> 밖에서도 접속 (다른 와이파이·데이터) — PIN 6자리 이상 필요</label>
+          <div class="row"><button data-act="mobileSave" class="primary">저장</button><span id="mStat" class="muted"></span></div>
+          <div id="mLinks" class="mlinks"></div>
+          <p class="hint">처음 켤 때 <b>Windows 보안 경고</b> 창이 뜨면 <b>개인 네트워크</b>에 체크하고 [허용]을 누르세요.</p>
+        </div>
+        <div class="qr" id="mQr"></div>
+      </div>
+      <div class="notify-box">
+        <h3>휴대폰 알림</h3>
+        <p class="hint">발행 실패·멈춤·로그인 풀림이 생기면 휴대폰으로 바로 알려 드립니다. 무료 앱 <b>ntfy</b>를 설치하고, 아래 QR을 찍거나 주제 이름을 구독하세요. 알림을 누르면 대시보드가 열려 바로 조치할 수 있습니다.</p>
+        <div class="mobile-grid">
+          <div>
+            <div class="mlinks"><div><span>구독할 주제</span><b id="nTopic"></b></div></div>
+            <label class="chk"><input type="checkbox" id="nOn"> 문제가 생기면 휴대폰으로 알림 보내기</label>
+            <div class="row wrap"><button data-act="notifySave" class="primary">저장</button><button data-act="notifyTest">시험 알림 보내기</button></div>
+            <p class="hint">안드로이드: Play 스토어에서 'ntfy' 설치 → [+] → 주제 이름 입력 → 구독<br>아이폰: App Store에서 'ntfy' 설치 → [+] → 주제 이름 입력 → 구독</p>
+          </div>
+          <div class="qr" id="nQr"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 기록 -->
+  <section id="tab-logs" class="tab">
+    <div class="panel">
+      <div class="panel-head"><h2>작업 기록</h2><button data-act="refreshLogs" class="ghost">새로고침</button></div>
+      <div id="logList" class="logs"></div>
+    </div>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

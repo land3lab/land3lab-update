@@ -1,0 +1,48 @@
+"""휴대폰 알림 (ntfy).
+
+무료 알림 앱 ntfy(안드로이드·아이폰)에서 이 프로그램의 '주제(topic)'를 구독하면,
+발행 실패·멈춤·로그인 풀림 같은 일이 생길 때 휴대폰으로 바로 알림이 온다.
+주제 이름은 무작위로 만들어 남이 짐작하기 어렵다. 알림에는 비밀번호·토큰을 넣지 않는다.
+"""
+import base64
+import secrets
+import threading
+import urllib.request
+
+from . import config, db
+
+SERVER = "https://ntfy.sh"
+
+
+def topic():
+    t = config.load()["notify"].get("topic")
+    if not t:
+        t = "land3lab-" + secrets.token_hex(8)
+        config.update({"notify": {"topic": t}})
+    return t
+
+
+def subscribe_url():
+    return f"{SERVER}/{topic()}"
+
+
+def send(title, message, urgent=False, link=None, force=False):
+    """알림 보내기. 실패해도 발행에는 영향이 없도록 백그라운드에서 조용히 보낸다."""
+    n = config.load()["notify"]
+    if not (n.get("enabled") or force):
+        return
+
+    def run():
+        try:
+            # 한글 제목은 RFC 2047 방식으로 보낸다 (ntfy가 지원)
+            headers = {"Title": "=?UTF-8?B?" + base64.b64encode(title.encode("utf-8")).decode() + "?=",
+                       "Priority": "high" if urgent else "default", "Tags": "warning" if urgent else "white_check_mark"}
+            go = link or config.load()["mobile"].get("go_url")
+            if go:
+                headers["Click"] = go
+            req = urllib.request.Request(f"{SERVER}/{topic()}", data=message.encode("utf-8"), headers=headers,
+                                         method="POST")
+            urllib.request.urlopen(req, timeout=15).read()
+        except Exception as e:
+            db.log("warn", f"휴대폰 알림을 보내지 못했습니다: {e}")
+    threading.Thread(target=run, daemon=True).start()

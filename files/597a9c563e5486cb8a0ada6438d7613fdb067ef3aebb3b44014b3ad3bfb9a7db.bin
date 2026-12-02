@@ -1,0 +1,408 @@
+"""네이버 블로그 자동 입력/발행 (PC의 Edge 브라우저를 조작).
+
+네이버 공식 글쓰기 API가 종료되어 화면 조작 방식을 쓴다. 네이버가 화면을 바꾸면
+selectors.json 만 고치면 된다. 어느 단계에서 멈췄는지 항상 기록하고,
+화면 캡처와 HTML을 data/diagnostics 에 남긴다.
+"""
+import re
+import time
+from datetime import datetime
+
+from . import config, db, images
+
+
+class NaverError(Exception):
+    def __init__(self, step, message):
+        super().__init__(f"[{step}] {message}")
+        self.step = step
+
+
+class NeedLogin(NaverError):
+    """로그인 화면·보호조치 화면이 나온 경우. 네이버 발행 전체를 멈춰야 한다 (다시 시도하면 계정이 더 막힐 수 있음)."""
+
+
+def _check_account(page):
+    url = page.url
+    if "nid.naver.com" not in url:
+        return
+    if any(k in url for k in ("idSafetyRelease", "protect", "safety")):
+        raise NeedLogin("아이디 보호조치", "네이버가 아이디 보호조치를 걸었습니다. 네이버에서 본인 인증으로 보호조치를 "
+                        "해제한 뒤 [네이버 로그인]을 다시 하고, 대시보드에서 [다시 시도]를 눌러 주세요. "
+                        "그때까지 네이버 자동 발행은 모두 멈춥니다.")
+    raise NeedLogin("로그인", "네이버 로그인이 풀렸습니다. [예약 · 준비 → 네이버 로그인 창 열기]로 다시 로그인한 뒤 "
+                    "[다시 시도]를 눌러 주세요. 그때까지 네이버 자동 발행은 모두 멈춥니다.")
+
+
+def _launch(pw, headless=False):
+    cfg = config.load()
+    config.BROWSER_PROFILE.mkdir(parents=True, exist_ok=True)
+    # chromium_sandbox=True: 브라우저 보안 샌드박스를 켠 채로 실행 (--no-sandbox 경고 없음)
+    kwargs = dict(user_data_dir=str(config.BROWSER_PROFILE), headless=headless, chromium_sandbox=True,
+                  viewport={"width": 1400, "height": 950}, locale="ko-KR")
+    channel = cfg["naver"].get("browser_channel") or None
+    try:
+        return pw.chromium.launch_persistent_context(channel=channel, **kwargs)
+    except Exception:
+        # Edge를 못 찾으면 기본 Chromium (설치 시 받아둔 경우)
+        return pw.chromium.launch_persistent_context(**kwargs)
+
+
+def _first(scope, candidates, timeout=4000, fmt=None):
+    """후보 선택자 중 화면에 보이는 첫 요소를 돌려준다."""
+    deadline = time.time() + timeout / 1000
+    while True:
+        for sel in candidates:
+            sel = sel.format(**fmt) if fmt else sel
+            try:
+                loc = scope.locator(sel)
+                if loc.count() and loc.first.is_visible():
+                    return loc.first
+            except Exception:
+                continue
+        if time.time() > deadline:
+            return None
+        time.sleep(0.3)
+
+
+def _editor_scope(page, sel):
+    """에디터가 iframe(mainFrame) 안에 있는 경우도 처리한다."""
+    for _ in range(40):
+        for frame in [page.main_frame] + page.frames:
+            try:
+                for s in sel["title"]:
+                    if frame.locator(s).count():
+                        return frame
+            except Exception:
+                pass
+        time.sleep(0.5)
+    return None
+
+
+def _diagnose(page, step):
+    try:
+        config.DIAG_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        page.screenshot(path=str(config.DIAG_DIR / f"{stamp}_{step}.png"), full_page=True)
+        (config.DIAG_DIR / f"{stamp}_{step}.html").write_text(page.content(), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _type_lines(page, text):
+    """줄 단위로 입력. 빈 줄은 문단 구분으로 쓴다."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    for i, line in enumerate(lines):
+        if line:
+            page.keyboard.insert_text(line)
+        if i < len(lines) - 1:
+            page.keyboard.press("Enter")
+
+
+def _upload_photos(page, scope, sel, files, ai_label, log):
+    btn = _first(scope, sel["image_button"])
+    if not btn:
+        raise NaverError("사진 버튼", "에디터의 [사진] 버튼을 찾지 못했습니다.")
+    with page.expect_file_chooser(timeout=15000) as fc:
+        btn.click()
+    fc.value.set_files([str(f) for f in files])
+    # 업로드 완료 대기
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        comps = 0
+        for s in sel["image_component"]:
+            try:
+                comps = max(comps, scope.locator(s).count())
+            except Exception:
+                pass
+        if comps >= len(files):
+            break
+        time.sleep(1)
+    else:
+        raise NaverError("사진 업로드", f"사진 {len(files)}장이 에디터에 들어가지 않았습니다.")
+    log(f"사진 {len(files)}장 업로드 완료")
+    if ai_label:
+        _turn_on_ai(scope, sel, len(files), log)
+
+
+def _is_on(loc):
+    try:
+        attrs = loc.evaluate("e => ({ac: e.getAttribute('aria-checked'), ap: e.getAttribute('aria-pressed'),"
+                             " cls: e.className || '', chk: !!e.checked,"
+                             " inner: !!(e.querySelector && e.querySelector('input:checked'))})")
+    except Exception:
+        return False
+    cls = str(attrs["cls"]).lower()
+    return (attrs["ac"] == "true" or attrs["ap"] == "true" or attrs["chk"] or attrs["inner"]
+            or bool(re.search(r"(^|[\s_-])(on|active|checked|selected)($|[\s_-])", cls)))
+
+
+def _turn_on_ai(scope, sel, count, log):
+    """각 사진의 'AI 활용 설정' 스위치를 켜 본다. 스위치를 못 찾거나 켜졌는지 확인되지 않아도
+    발행은 멈추지 않고 기록만 남긴다 (사용자 요청)."""
+    try:
+        _try_ai(scope, sel, count, log)
+    except Exception as e:
+        log(f"AI 활용 설정 확인 생략: {str(e).splitlines()[0]} — 발행은 계속합니다.")
+
+
+def _try_ai(scope, sel, count, log):
+    toggles = []
+    for s in sel["ai_toggle"]:
+        try:
+            loc = scope.locator(s)
+            if loc.count():
+                toggles = [loc.nth(i) for i in range(loc.count())]
+                break
+        except Exception:
+            continue
+    if not toggles:
+        raise NaverError("AI 활용 설정", "스위치를 찾지 못했습니다.")
+    for t in toggles[:count]:
+        if not _is_on(t):
+            t.click(timeout=3000)
+            time.sleep(0.5)
+        if not _is_on(t):
+            raise NaverError("AI 활용 설정", "켜진 상태를 확인하지 못했습니다.")
+    log("AI 활용 설정 켬")
+
+
+def _fill(page, scope, sel, post, files, cfg, log):
+    title_el = _first(scope, sel["title"], timeout=15000)
+    if not title_el:
+        raise NaverError("제목", "제목 입력 칸을 찾지 못했습니다.")
+    title_el.click()
+    page.keyboard.insert_text(post["title"])
+    log("제목 입력")
+
+    body_el = _first(scope, sel["body"], timeout=8000)
+    if not body_el:
+        raise NaverError("본문", "본문 입력 칸을 찾지 못했습니다.")
+    body_el.click()
+
+    if files and cfg["photo_first"]:
+        _upload_photos(page, scope, sel, files, cfg["ai_label"], log)
+        # 사진 아래 마지막 문단으로 커서 이동
+        last = scope.locator(sel["body"][0])
+        if last.count():
+            last.last.click()
+        page.keyboard.press("End")
+    _type_lines(page, post["body"])
+    log("본문 입력")
+    if files and not cfg["photo_first"]:
+        page.keyboard.press("Enter")
+        _upload_photos(page, scope, sel, files, cfg["ai_label"], log)
+
+    # 입력 확인
+    text = scope.locator(".se-main-container, .se-content").first.inner_text() if \
+        scope.locator(".se-main-container, .se-content").count() else ""
+    probe = next((l for l in post["body"].split("\n") if len(l.strip()) > 8), "")[:15]
+    if probe and probe not in text:
+        raise NaverError("본문 확인", "본문이 에디터에 들어가지 않았습니다.")
+
+
+def _open_publish_layer(scope, sel, cfg, tags, log):
+    btn = _first(scope, sel["publish_open"], timeout=6000)
+    if not btn:
+        raise NaverError("발행 버튼", "오른쪽 위 [발행] 버튼을 찾지 못했습니다.")
+    btn.click()
+    time.sleep(1.2)
+    if cfg["category"]:
+        opener = _first(scope, sel["category_open"], timeout=5000)
+        if not opener:
+            raise NaverError("카테고리", "카테고리 선택 상자를 찾지 못했습니다.")
+        opener.click()
+        item = _first(scope, sel["category_item"], timeout=5000, fmt={"category": cfg["category"]})
+        if not item:
+            raise NaverError("카테고리", f"'{cfg['category']}' 카테고리가 블로그에 있는지 확인해 주세요.")
+        item.click()
+        log(f"카테고리: {cfg['category']}")
+    tag_box = _first(scope, sel["tag_input"], timeout=4000)
+    if tags and tag_box:
+        for t in tags[:30]:
+            tag_box.click()
+            tag_box.type(t)
+            tag_box.press("Enter")
+        log(f"태그 {min(len(tags), 30)}개 입력")
+    elif tags:
+        raise NaverError("태그", "태그 입력 칸을 찾지 못했습니다.")
+
+
+def _wait_post_url(page, pattern, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for p in page.context.pages:
+            try:
+                urls = [p.url] + [f.url for f in p.frames]   # 글쓰기 화면이 iframe 안에서 바뀌는 경우까지
+            except Exception:
+                continue
+            for u in urls:
+                if re.search(pattern, u) and "PostWriteForm" not in u and "Redirect=Write" not in u:
+                    return u
+        time.sleep(1)
+    return None
+
+
+def _norm_title(t):
+    return re.sub(r"\s+", "", t or "")
+
+
+def find_published(blog_id, title, timeout=0):
+    """블로그 RSS(최신 글 목록)에서 같은 제목의 글을 찾아 주소를 돌려준다. 없으면 None.
+    발행 후 주소를 못 찾았을 때 확인용, 그리고 [다시 시도] 때 같은 글이 두 번 올라가지 않게 하는 확인용."""
+    import urllib.request
+    import xml.etree.ElementTree as ET
+    want = _norm_title(title)
+    deadline = time.time() + timeout
+    while True:
+        try:
+            req = urllib.request.Request(f"https://rss.blog.naver.com/{blog_id}.xml",
+                                         headers={"User-Agent": "Mozilla/5.0 LAND3LAB"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                root = ET.fromstring(r.read())
+            for item in root.iter("item"):
+                if _norm_title(item.findtext("title")) == want:
+                    link = (item.findtext("link") or "").split("?")[0]
+                    return link or f"https://blog.naver.com/{blog_id}"
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return None
+        time.sleep(15)
+
+
+def split_tags(*sources):
+    out = []
+    for s in sources:
+        for t in re.split(r"[,#\s]+", s or ""):
+            t = t.strip()
+            if t and t not in out:
+                out.append(t)
+    return out
+
+
+def _photo_alert(seq):
+    """사진 폴더를 못 찾았다는 알림은 하루에 한 번만 보낸다."""
+    from . import notify
+    today = datetime.now().strftime("%Y-%m-%d")
+    if config.load().get("photo_alert_day") == today:
+        return
+    config.update({"photo_alert_day": today})
+    db.log("warn", "사진 폴더를 찾을 수 없어 인스타용 정사각형 사진으로 블로그에 올리고 있습니다.", seq, "naver")
+    notify.send("📷 사진 폴더를 찾을 수 없어요",
+                "블로그는 멈추지 않고 인스타용 사진으로 대신 올리고 있어요.\n"
+                "가로 사진을 쓰려면 PC에서 [예약·준비 → 사진 폴더 연결]을 다시 해 주세요.")
+
+
+def run(seq, version="v1", mode="publish", log=None, force=False):
+    """mode: 'test'(입력만, 발행 안 함), 'publish'(예약 자동 발행).
+    force: 사용자가 '다시 올리기'를 고른 글 — 블로그에 같은 제목이 있어도 다시 올린다."""
+    from playwright.sync_api import sync_playwright
+
+    log = log or (lambda m: db.log("info", m, seq, "naver"))
+    cfg_all = config.load()
+    cfg = cfg_all["naver"]
+    sel = config.selectors()
+    fmt = {"blog_id": cfg["blog_id"]}
+    post = db.get_post(seq, "naver", version)
+    if not post:
+        raise NaverError("원고", f"{seq}번 {db.VERSIONS.get(version, version)} 블로그 원고가 없습니다.")
+    files = images.find(images.resolve_root(), "naver", seq, post.get("blog_image", ""))[:10]
+    if not files:
+        files = images.hosted_fallback(seq)
+        if files:
+            log("가로 사진을 찾지 못해 인터넷에 올려 둔 정사각형 사진으로 대신 올립니다.")
+            _photo_alert(seq)
+    if not files:
+        log("사진 파일을 찾지 못해 사진 없이 진행합니다.")
+        if mode == "publish":
+            raise NaverError("사진", f"{seq}번 사진을 찾지 못했습니다. [예약·준비 → 사진 폴더 연결]을 확인해 주세요.")
+    tags = split_tags(post.get("tags"), cfg.get("default_tags"))
+    if mode == "publish" and not force:
+        already = find_published(cfg["blog_id"], post["title"])
+        if already:
+            log(f"블로그에 같은 제목의 글이 이미 있어 다시 올리지 않습니다: {already}")
+            return already
+
+    with sync_playwright() as pw:
+        ctx = _launch(pw)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        step = "글쓰기 화면"
+        try:
+            page.goto(sel["write_url"].format(**fmt), wait_until="domcontentloaded", timeout=45000)
+            time.sleep(2)
+            _check_account(page)
+            scope = _editor_scope(page, sel)
+            if scope is None:
+                raise NaverError(step, "글쓰기 에디터가 열리지 않았습니다.")
+            for key in ("popup_cancel", "help_close"):
+                b = _first(scope, sel[key], timeout=1500)
+                if b:
+                    b.click()
+            log("글쓰기 화면 열림")
+            step = "입력"
+            _fill(page, scope, sel, post, files, cfg, log)
+            if mode == "test":
+                log("입력 시험 완료 — 발행하지 않았습니다. 창을 확인한 뒤 닫아 주세요.")
+                _wait_closed(ctx, 600)
+                return None
+            step = "발행 설정"
+            _check_account(page)
+            _open_publish_layer(scope, sel, cfg, tags, log)
+            pattern = sel["post_url_pattern"].format(**fmt)
+            if not cfg["auto_publish"]:
+                log("발행 창을 열었습니다. 내용을 확인하고 직접 [발행]을 눌러 주세요. (10분 대기)")
+                url = _wait_post_url(page, pattern, 600)
+                if not url:
+                    raise NaverError("최종 발행", "10분 안에 발행이 확인되지 않았습니다.")
+            else:
+                confirm = _first(scope, sel["publish_confirm"], timeout=5000)
+                if not confirm:
+                    raise NaverError("최종 발행", "발행 확인 버튼을 찾지 못했습니다.")
+                confirm.click()
+                url = _wait_post_url(page, pattern, 60)
+                if not url:
+                    log("게시물 주소를 화면에서 찾지 못해 블로그 글 목록에서 확인하는 중… (최대 3분)")
+                    url = find_published(cfg["blog_id"], post["title"], timeout=180)
+                if not url:
+                    raise NaverError("최종 발행", "발행 버튼을 눌렀지만 블로그에서 새 글을 찾지 못했습니다. "
+                                     "블로그에 올라갔는지 확인하고, 올라갔으면 [이미 올라감], 아니면 [다시 시도]를 눌러 주세요.")
+            log(f"발행 완료: {url}")
+            return url
+        except NaverError as e:
+            _diagnose(page, e.step)
+            raise
+        except Exception as e:
+            _diagnose(page, step)
+            raise NaverError(step, str(e).split("\n")[0]) from e
+        finally:
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
+
+def _wait_closed(ctx, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if not [p for p in ctx.pages if not p.is_closed()]:
+                return
+        except Exception:
+            return
+        time.sleep(1)
+
+
+def open_login():
+    """로그인 창을 띄우고 사용자가 닫을 때까지 기다린다. 로그인 정보는 data/naver_profile 에 남는다."""
+    from playwright.sync_api import sync_playwright
+    cfg = config.load()["naver"]
+    sel = config.selectors()
+    with sync_playwright() as pw:
+        ctx = _launch(pw)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.goto(sel["login_url"].format(blog_id=cfg["blog_id"]))
+        _wait_closed(ctx, 900)
+        try:
+            ctx.close()
+        except Exception:
+            pass

@@ -1,0 +1,183 @@
+"""휴대폰에서 대시보드 열기 (같은 와이파이).
+
+PC 대시보드(127.0.0.1:8765)와 별도로, 휴대폰용 입구(포트 8766)를 열고 닫는다.
+휴대폰 입구는 PIN을 맞혀야 들어올 수 있고, 맞히면 30일 동안 그 휴대폰을 기억한다.
+"""
+import hashlib
+import hmac
+import secrets
+import socket
+import threading
+import time
+
+from . import config, db
+
+SESSION_DAYS = 30
+MAX_FAILS = 5
+LOCK_SECONDS = 300
+GLOBAL_MAX_FAILS = 20        # 어디서든 1시간에 20번 틀리면
+GLOBAL_LOCK_SECONDS = 1800   # 30분 동안 모든 접속의 PIN 입력을 막는다
+INTERNET_PIN_LEN = 6
+
+_server = None
+_thread = None
+_sessions = {}          # 세션 값 → 만료 시각
+_fails = {}             # 접속 주소 → (실패 횟수, 잠금 해제 시각)
+_recent_fails = []      # 최근 실패 시각 (전체)
+_global_until = 0
+_lock = threading.Lock()
+
+
+def lan_ip():
+    """이 PC의 와이파이/랜 주소 (예: 192.168.0.12)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))   # 실제로 보내지 않음, 경로만 확인
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def url():
+    return f"http://{lan_ip()}:{config.load()['mobile']['port']}"
+
+
+def _hash(pin, salt):
+    return hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), 120_000).hex()
+
+
+def set_pin(pin):
+    pin = (pin or "").strip()
+    if not pin.isdigit() or not 4 <= len(pin) <= 8:
+        raise ValueError("PIN은 숫자 4~8자리로 정해 주세요.")
+    if config.load()["mobile"].get("internet") and len(pin) < INTERNET_PIN_LEN:
+        raise ValueError(f"밖에서도 접속을 켠 경우 PIN은 {INTERNET_PIN_LEN}자리 이상이어야 합니다.")
+    salt = secrets.token_hex(16)
+    config.update({"mobile": {"pin_hash": _hash(pin, salt), "salt": salt, "pin_len": len(pin)}})
+    with _lock:
+        _sessions.clear()      # PIN을 바꾸면 기존 휴대폰도 다시 로그인
+
+
+def check_pin(pin, addr):
+    """맞으면 새 세션 값을 돌려준다. 5번 틀리면 5분 동안 잠근다."""
+    global _global_until
+    with _lock:
+        if _global_until > time.time():
+            raise PermissionError(f"PIN 오류가 너무 많아 잠시 잠겼습니다. {int(_global_until - time.time()) // 60 + 1}분 뒤 "
+                                  "다시 시도해 주세요.")
+        n, until = _fails.get(addr, (0, 0))
+        if until > time.time():
+            raise PermissionError(f"PIN을 여러 번 틀려 잠겼습니다. {int(until - time.time()) // 60 + 1}분 뒤 다시 시도해 주세요.")
+    m = config.load()["mobile"]
+    if not m.get("pin_hash") or not hmac.compare_digest(_hash((pin or "").strip(), m["salt"]), m["pin_hash"]):
+        with _lock:
+            n += 1
+            _fails[addr] = (n, time.time() + LOCK_SECONDS if n >= MAX_FAILS else 0)
+            now = time.time()
+            _recent_fails[:] = [t for t in _recent_fails if t > now - 3600] + [now]
+            if len(_recent_fails) >= GLOBAL_MAX_FAILS:
+                _global_until = now + GLOBAL_LOCK_SECONDS
+                _recent_fails.clear()
+        db.log("warn", f"휴대폰 PIN 오류 ({addr}, {n}회)")
+        raise PermissionError("PIN이 맞지 않습니다.")
+    with _lock:
+        _fails.pop(addr, None)
+        sid = secrets.token_urlsafe(32)
+        _sessions[sid] = time.time() + SESSION_DAYS * 86400
+    db.log("info", f"휴대폰 접속 ({addr})")
+    return sid
+
+
+def valid(sid):
+    if not sid:
+        return False
+    with _lock:
+        exp = _sessions.get(sid)
+        if exp and exp > time.time():
+            return True
+        _sessions.pop(sid, None)
+        return False
+
+
+def running():
+    return _server is not None
+
+
+def start():
+    """휴대폰 입구를 연다. 처음 열 때 Windows 방화벽 창이 뜨면 [허용]을 눌러야 한다."""
+    global _server, _thread
+    if _server:
+        return url()
+    m = config.load()["mobile"]
+    if not m.get("pin_hash"):
+        raise ValueError("먼저 휴대폰 PIN을 정해 주세요.")
+    from . import server
+    _server = server.serve(m["port"], host="0.0.0.0", remote=True)
+    _thread = threading.Thread(target=_server.serve_forever, daemon=True)
+    _thread.start()
+    db.log("info", f"휴대폰 입구 열림: {url()}")
+    return url()
+
+
+def stop():
+    global _server, _thread
+    if _server:
+        srv, _server = _server, None
+        threading.Thread(target=lambda: (srv.shutdown(), srv.server_close()), daemon=True).start()
+        db.log("info", "휴대폰 입구 닫힘")
+    with _lock:
+        _sessions.clear()
+
+
+def status():
+    from . import tunnel
+    m = config.load()["mobile"]
+    t = tunnel.status()
+    return {"enabled": bool(m.get("enabled")), "running": running(), "has_pin": bool(m.get("pin_hash")),
+            "url": url() if running() else "", "port": m["port"], "pin_len": m.get("pin_len", 0),
+            "internet": bool(m.get("internet")), "tunnel": t, "go_url": t["go_url"] or (m.get("go_url") if t["running"] else ""),
+            "tunnel_starting": _tunnel_starting}
+
+
+_tunnel_starting = False
+
+
+def start_internet():
+    """밖에서 접속 켜기 (처음엔 cloudflared를 내려받느라 1~2분 걸릴 수 있어 백그라운드로)."""
+    global _tunnel_starting
+    from . import tunnel
+    if _tunnel_starting:
+        return
+
+    def run():
+        global _tunnel_starting
+        _tunnel_starting = True
+        try:
+            tunnel.start(lambda msg: db.log("info", msg))
+        except Exception as e:
+            db.log("error", f"밖에서 접속을 켜지 못했습니다: {e}")
+            tunnel._error = str(e)
+        finally:
+            _tunnel_starting = False
+    threading.Thread(target=run, daemon=True).start()
+
+
+def stop_internet():
+    from . import tunnel
+    tunnel.stop()
+
+
+def best_url():
+    """휴대폰에 알려 줄 주소: 고정 주소 > 외부 접속 주소 > 같은 와이파이 주소."""
+    st = status()
+    return st["go_url"] or st["tunnel"]["url"] or st["url"]
+
+
+def qr_svg(text):
+    import segno
+    import io
+    buf = io.BytesIO()
+    segno.make(text, error="m").save(buf, kind="svg", scale=6, border=2, dark="#1d2320")
+    return buf.getvalue()

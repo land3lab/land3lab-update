@@ -1,0 +1,286 @@
+"""인스타용 사진을 인터넷 주소로 올리기 (Vercel).
+
+Instagram API는 PC의 파일을 받지 않고 공개 JPEG 주소에서 사진을 가져간다.
+사진 폴더의 인스타용(1:1) 사진을 JPEG로 바꿔 Vercel 프로젝트(land3lab-insta)에 올리고,
+https://<주소>/insta/01.jpg 형식을 [공개 JPEG 주소 형식]에 자동으로 넣는다.
+"""
+import hashlib
+import io
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from . import config, db, images
+
+API = "https://api.vercel.com"
+PROJECT = "land3lab-insta"
+
+
+class HostingError(Exception):
+    pass
+
+
+def to_jpeg(path):
+    """인스타 규격(JPEG, 비율 4:5~1.91:1, 최대 1440px)으로 바꾼다."""
+    from PIL import Image
+    im = Image.open(path).convert("RGB")
+    w, h = im.size
+    r = w / h
+    if r < 0.8:
+        nh = int(w / 0.8)
+        top = (h - nh) // 2
+        im = im.crop((0, top, w, top + nh))
+    elif r > 1.91:
+        nw = int(h * 1.91)
+        left = (w - nw) // 2
+        im = im.crop((left, 0, left + nw, h))
+    if max(im.size) > 1440:
+        im.thumbnail((1440, 1440), Image.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=90, optimize=True)
+    return buf.getvalue()
+
+
+def collect(say):
+    root = config.load()["images"]["root"]
+    if not images.clean(root) or not images.clean(root).is_dir():
+        raise HostingError("먼저 [예약 · 준비 → 사진 폴더 연결]을 해 주세요.")
+    files, missing, folder = {}, [], None
+    for h in db.rows("SELECT seq, insta_image FROM neighborhoods ORDER BY seq"):
+        found = images.find(root, "instagram", h["seq"], h["insta_image"])
+        if not found:
+            missing.append(h["seq"])
+            continue
+        if images._hint_of(found[0].parent.name) == "naver":
+            raise HostingError(f"인스타용 사진 대신 블로그용 가로 사진({found[0].parent.name})이 선택됐습니다. "
+                               "사진 폴더 연결에 02_인스타_정사각형_1x1 폴더가 들어 있는 상위 폴더를 넣어 주세요.")
+        files[f"insta/{h['seq']:02d}.jpg"] = to_jpeg(found[0])
+        folder = folder or found[0].parent
+    if not files:
+        raise HostingError("인스타용 사진을 찾지 못했습니다. 사진 폴더 연결에 02_인스타_정사각형_1x1 폴더가 들어 있는 "
+                           "상위 폴더를 넣어 주세요.")
+    say(f"인스타 사진 폴더: {folder}")
+    say(f"사진 {len(files)}장을 JPEG로 변환했습니다." + (f" (사진 없음: {missing}번)" if missing else ""))
+    return files, missing
+
+
+def _req(method, path, token, body=None, raw=None, headers=None, team=None, timeout=120):
+    url = API + path
+    if team:
+        url += ("&" if "?" in url else "?") + "teamId=" + urllib.parse.quote(team)
+    h = {"Authorization": f"Bearer {token}"}
+    data = None
+    if raw is not None:
+        data = raw
+        h["Content-Type"] = "application/octet-stream"
+    elif body is not None:
+        data = json.dumps(body).encode("utf-8")
+        h["Content-Type"] = "application/json"
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            txt = r.read().decode("utf-8") or "{}"
+            return json.loads(txt)
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read().decode("utf-8")).get("error", {})
+            msg = err.get("message") or str(e)
+        except Exception:
+            msg = str(e)
+        if e.code in (401, 403) and "token" in msg.lower():
+            msg = "Vercel 토큰이 올바르지 않습니다. 토큰을 다시 만들어 넣어 주세요."
+        raise HostingError(f"Vercel 오류: {msg}") from e
+    except urllib.error.URLError as e:
+        raise HostingError(f"인터넷 연결 오류: {e.reason}") from e
+
+
+def _team(token):
+    me = _req("GET", "/v2/user", token).get("user", {})
+    return me.get("defaultTeamId") or None
+
+
+def _public_ok(url, image=True):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=30) as r:
+            return r.status == 200 and (not image or "image" in (r.headers.get("Content-Type") or ""))
+    except Exception:
+        return False
+
+
+def _deploy(token, project, files, say, test_path, check_image=True):
+    """파일들을 Vercel 프로젝트에 올리고 공개 주소(호스트 이름)를 돌려준다."""
+    team = _team(token)
+    manifest = []
+    for i, (name, data) in enumerate(sorted(files.items()), 1):
+        sha = hashlib.sha1(data).hexdigest()
+        _req("POST", "/v2/files", token, raw=data, team=team,
+             headers={"x-vercel-digest": sha, "Content-Length": str(len(data))})
+        manifest.append({"file": name, "sha": sha, "size": len(data)})
+        if i % 10 == 0:
+            say(f"업로드 {i}/{len(files)}")
+    say("업로드 완료, 배포 중…")
+    dep = _req("POST", "/v13/deployments?skipAutoDetectionConfirmation=1", token, team=team, body={
+        "name": project, "project": project, "target": "production", "files": manifest,
+        "projectSettings": {"framework": None, "buildCommand": None, "installCommand": None,
+                            "outputDirectory": None}})
+    dep_id = dep["id"]
+    deadline = time.time() + 300
+    while time.time() < deadline:
+        d = _req("GET", f"/v13/deployments/{dep_id}", token, team=team)
+        state = d.get("readyState") or d.get("status")
+        if state == "READY" and (d.get("aliasAssigned") or d.get("alias")):
+            break
+        if state in ("ERROR", "CANCELED"):
+            raise HostingError(f"Vercel 배포 실패: {d.get('errorMessage') or state}")
+        time.sleep(3)
+    else:
+        raise HostingError("Vercel 배포 시간이 초과됐습니다. 잠시 후 다시 눌러 주세요.")
+    aliases = sorted((a for a in (d.get("alias") or []) if a.endswith(".vercel.app")), key=len)
+    host = aliases[0] if aliases else d.get("url")
+    test_url = f"https://{host}/{test_path}"
+    if not _public_ok(test_url, check_image):
+        # 새 프로젝트에 '배포 보호'가 켜져 있으면 외부에서 열 수 없다 → 끈다
+        say("배포 보호를 끄는 중…")
+        _req("PATCH", f"/v9/projects/{project}", token, team=team, body={"ssoProtection": None})
+        time.sleep(3)
+        if not _public_ok(test_url, check_image):
+            raise HostingError(f"주소가 외부에서 열리지 않습니다: {test_url} — Vercel 프로젝트 설정의 "
+                               "Deployment Protection을 꺼 주세요.")
+    return host
+
+
+def publish(say, token=None):
+    token = (token or config.load()["hosting"]["vercel_token"]).strip()
+    if not token:
+        raise HostingError("Vercel 토큰을 넣고 저장해 주세요.")
+    files, missing = collect(say)
+    files["index.html"] = ("<!doctype html><meta charset=utf-8><title>LAND3LAB</title>"
+                           "<p>LAND3LAB 인스타 사진 보관소</p>").encode("utf-8")
+    host = _deploy(token, PROJECT, files, say, "insta/01.jpg" if "insta/01.jpg" in files else "index.html",
+                   check_image="insta/01.jpg" in files)
+    template = f"https://{host}/insta/{{seq:02d}}.jpg"
+    config.update({"instagram": {"image_url_template": template},
+                   "hosting": {"vercel_host": host, "uploaded_at": db.now(), "count": len(files) - 1}})
+    db.log("info", f"인스타 사진 {len(files) - 1}장 업로드 완료: {template}", channel="instagram")
+    say(f"완료: {template}")
+    return {"template": template, "count": len(files) - 1, "missing": missing}
+
+
+GO_PROJECT = "land3lab-go"
+
+
+def redirect_page(target):
+    """고정 주소 첫 화면. 홈 화면 아이콘으로 열면 바로 대시보드로 넘어가고,
+    인터넷 앱으로 열면 [대시보드 열기] 버튼과 '이 화면을 홈 화면에 추가하세요' 안내를 보여 준다
+    (대시보드 주소는 PC를 켤 때마다 바뀌므로 홈 화면에는 이 고정 주소를 저장해야 한다)."""
+    t = json.dumps(target)
+    from datetime import datetime
+    updated = datetime.now().strftime("%m/%d %H:%M")
+    return f"""<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#1f6b4f"><meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/icon.png">
+<title>LAND3LAB</title>
+<script>
+  var target = {t};
+  var updated = "{updated}";
+  var standalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone;
+  // PC 프로그램이 켜져 있는지 먼저 확인하고 넘어간다 (꺼져 있으면 브라우저 오류 대신 안내)
+  function check(cb) {{
+    var done = false, ctl = window.AbortController ? new AbortController() : null;
+    var timer = setTimeout(function () {{ if (!done) {{ done = true; if (ctl) ctl.abort(); cb(false); }} }}, 8000);
+    fetch(target + "/manifest.webmanifest?ping=" + Date.now(), {{mode: "no-cors", cache: "no-store", signal: ctl ? ctl.signal : undefined}})
+      .then(function () {{ if (!done) {{ done = true; clearTimeout(timer); cb(true); }} }})
+      .catch(function () {{ if (!done) {{ done = true; clearTimeout(timer); cb(false); }} }});
+  }}
+  function offline() {{
+    document.getElementById("off").style.display = "block";
+    document.getElementById("go").textContent = "다시 시도";
+    document.getElementById("go").onclick = function (e) {{ e.preventDefault(); location.reload(); }};
+  }}
+  document.addEventListener("DOMContentLoaded", function () {{
+    document.getElementById("go").onclick = function (e) {{
+      e.preventDefault();
+      check(function (ok) {{ if (ok) location.replace(target); else offline(); }});
+    }};
+    if (standalone) check(function (ok) {{ if (ok) location.replace(target); else offline(); }});
+  }});
+</script>
+<style>
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#f4f5f2;color:#1d2320;
+font-family:"Pretendard","Malgun Gothic","Apple SD Gothic Neo",system-ui,sans-serif}}
+main{{background:#fff;border:1px solid #e2e5df;border-radius:14px;padding:26px 22px;width:min(360px,calc(100vw - 32px));box-sizing:border-box}}
+.logo{{width:44px;height:44px;border-radius:11px;background:#1f6b4f;color:#fff;display:grid;place-items:center;font-weight:800;margin-bottom:12px}}
+h1{{font-size:18px;margin:0 0 14px}}
+a.go{{display:block;text-align:center;padding:14px;border-radius:10px;background:#1f6b4f;color:#fff;font-weight:700;text-decoration:none;font-size:16px}}
+.tip{{margin-top:16px;padding:12px;border-radius:10px;background:#e7eefb;color:#1d3f7a;font-size:13.5px;line-height:1.6}}
+.muted{{color:#69736d;font-size:12.5px;margin-top:12px;line-height:1.6}}
+.off{{display:none;margin-top:14px;padding:12px;border-radius:10px;background:#fbe7e5;color:#7a1b15;font-size:13.5px;line-height:1.6}}
+</style></head><body><main>
+<div class="logo">L3</div><h1>LAND3LAB 자동 발행</h1>
+<a class="go" id="go" href="{target}">대시보드 열기</a>
+<div class="off" id="off"><b>PC와 연결할 수 없어요.</b><br>PC가 꺼져 있거나, 절전 상태이거나, LAND3LAB 프로그램(검은 창)이 꺼져 있어요.
+PC에서 프로그램을 켜면 1~2분 뒤 다시 연결됩니다.<br><span class="muted">마지막으로 PC와 연결된 시각: {updated}</span></div>
+<div class="tip"><b>이 화면을 홈 화면에 추가하세요.</b><br>
+안드로이드: 크롬 ⋮ → 홈 화면에 추가<br>아이폰: 사파리 공유 버튼 → 홈 화면에 추가<br>
+그 아이콘으로 열면 PC를 껐다 켜도 항상 최신 주소로 연결됩니다.</div>
+<p class="muted">열리지 않으면 PC와 LAND3LAB 프로그램(검은 창)이 켜져 있는지 확인하세요.</p>
+</main></body></html>""".encode("utf-8")
+
+
+def _go_manifest():
+    return json.dumps({"name": "LAND3LAB 자동 발행", "short_name": "LAND3LAB", "start_url": "/",
+                       "display": "standalone", "background_color": "#f4f5f2", "theme_color": "#1f6b4f",
+                       "lang": "ko", "icons": [{"src": "/icon.png", "sizes": "512x512", "type": "image/png",
+                                                "purpose": "any maskable"}]}, ensure_ascii=False).encode("utf-8")
+
+
+def publish_redirect(target):
+    """고정 주소 → 지금의 외부 접속 주소로 넘겨주는 페이지를 올린다. 고정 주소를 돌려준다."""
+    token = config.load()["hosting"].get("vercel_token", "").strip()
+    if not token:
+        raise HostingError("Vercel 토큰이 없어 고정 주소를 만들 수 없습니다.")
+    if not target.startswith("https://") or "'" in target or "<" in target:
+        raise HostingError("주소 형식이 올바르지 않습니다.")
+    from pathlib import Path
+    files = {"index.html": redirect_page(target),
+             "manifest.webmanifest": _go_manifest(),
+             "icon.png": (Path(__file__).parent / "web" / "icon.png").read_bytes(),
+             "robots.txt": b"User-agent: *\nDisallow: /\n"}
+    host = _deploy(token, GO_PROJECT, files, lambda m: None, "robots.txt", check_image=False)
+    go = f"https://{host}"
+    config.update({"mobile": {"go_url": go}})
+    db.log("info", f"고정 주소 {go} → {target}")
+    return go
+
+
+UPDATE_PROJECT = "land3lab-update"
+
+
+def ensure_update_project():
+    """자동 업데이트 주소(land3lab-update.vercel.app)가 아직 없으면 저장된 Vercel 토큰으로 한 번 만든다.
+    (지금 버전을 '최신'으로 적어 두므로 아무것도 설치하지 않는다. 이후 새 버전은 이 주소에 올라온다.)"""
+    token = config.load()["hosting"].get("vercel_token", "").strip()
+    if not token:
+        return None
+    team = _team(token)
+    try:
+        _req("GET", f"/v9/projects/{UPDATE_PROJECT}", token, team=team)
+        return False   # 이미 있음
+    except HostingError as e:
+        if "not found" not in str(e).lower() and "404" not in str(e):
+            raise
+    from .server import VERSION
+    files = {"index.html": "<!doctype html><meta charset=utf-8><meta name=robots content=noindex>"
+                           "<title>LAND3LAB</title><p>LAND3LAB 업데이트 배포 주소</p>".encode("utf-8"),
+             "robots.txt": b"User-agent: *\nDisallow: /\n",
+             "manifest.json": json.dumps({"version": VERSION, "notes": "", "files": []}).encode("utf-8")}
+    host = _deploy(token, UPDATE_PROJECT, files, lambda m: None, "manifest.json", check_image=False)
+    db.log("info", f"자동 업데이트 주소를 만들었습니다: https://{host}")
+    if host and host != f"{UPDATE_PROJECT}.vercel.app":
+        config.update({"update": {"url": f"https://{host}"}})
+    return True

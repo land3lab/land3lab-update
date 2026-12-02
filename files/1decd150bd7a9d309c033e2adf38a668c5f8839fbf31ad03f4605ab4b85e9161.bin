@@ -1,0 +1,154 @@
+"""밖에서도 휴대폰으로 접속 (Cloudflare 무료 터널).
+
+PC에서 cloudflared를 실행해 휴대폰 입구(포트 8766)를 https://xxxx.trycloudflare.com 주소로 연다.
+공유기·방화벽 설정이 필요 없다. 이 주소는 실행할 때마다 바뀌므로, Vercel 토큰이 있으면
+고정 주소(https://land3lab-go.vercel.app)가 항상 최신 주소로 넘겨주도록 갱신한다.
+"""
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import urllib.request
+
+from . import config, db
+
+BIN_DIR = config.DATA_DIR / "bin"
+EXE_NAME = "land3lab-tunnel.exe" if os.name == "nt" else "land3lab-tunnel"
+DOWNLOAD = {
+    "nt": "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe",
+    "linux": "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+}
+URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+
+_proc = None
+_url = ""
+_go_url = ""
+_error = ""
+_want = False
+_lock = threading.Lock()
+
+
+class TunnelError(Exception):
+    pass
+
+
+def binary(say=lambda m: None):
+    """cloudflared 실행 파일. 없으면 Cloudflare 공식 배포처(GitHub)에서 한 번 받아 둔다."""
+    path = BIN_DIR / EXE_NAME
+    if path.is_file() and path.stat().st_size > 1_000_000:
+        return path
+    found = shutil.which("cloudflared")
+    if found:
+        return found
+    src = DOWNLOAD["nt" if os.name == "nt" else "linux"]
+    say("외부 접속 프로그램(cloudflared)을 처음 한 번 내려받는 중… (약 60MB)")
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".part")
+    try:
+        with urllib.request.urlopen(src, timeout=300) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+    except OSError as e:
+        raise TunnelError(f"cloudflared를 내려받지 못했습니다: {e}") from e
+    tmp.replace(path)
+    if os.name != "nt":
+        path.chmod(0o755)
+    return path
+
+
+def _reader(proc, ready):
+    global _url
+    for line in iter(proc.stderr.readline, ""):
+        m = URL_RE.search(line)
+        if m and not _url:
+            _url = m.group(0)
+            ready.set()
+    ready.set()
+
+
+def _launch(say):
+    global _proc, _url, _error
+    exe = binary(say)
+    port = config.load()["mobile"]["port"]
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    _url = ""
+    _proc = subprocess.Popen([str(exe), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                             encoding="utf-8", errors="replace", creationflags=flags)
+    ready = threading.Event()
+    threading.Thread(target=_reader, args=(_proc, ready), daemon=True).start()
+    ready.wait(45)
+    if not _url:
+        stop_proc()
+        raise TunnelError("외부 접속 주소를 만들지 못했습니다. 인터넷 연결을 확인하고 다시 켜 주세요.")
+    _error = ""
+    db.log("info", f"밖에서 접속 주소: {_url}")
+    _publish_go(say)
+    return _url
+
+
+def _publish_go(say):
+    """고정 주소(land3lab-go.vercel.app)를 최신 터널 주소로 갱신 (Vercel 토큰이 있을 때)."""
+    global _go_url
+    if not config.load()["hosting"].get("vercel_token"):
+        return
+    try:
+        from . import hosting
+        _go_url = hosting.publish_redirect(_url)
+        say(f"고정 주소 갱신: {_go_url}")
+    except Exception as e:   # 고정 주소가 안 돼도 터널 주소로는 접속 가능
+        db.log("warn", f"고정 주소 갱신 실패: {e}")
+
+
+def _watch():
+    """터널이 끊기면 다시 연다 (새 주소 → 고정 주소 갱신)."""
+    global _error
+    while _want:
+        time.sleep(20)
+        with _lock:
+            if _want and (_proc is None or _proc.poll() is not None):
+                try:
+                    _launch(lambda m: None)
+                except Exception as e:
+                    _error = str(e)
+                    db.log("error", f"외부 접속 재연결 실패: {e}")
+
+
+def start(say=lambda m: None):
+    global _want
+    with _lock:
+        _want = True
+        if _proc and _proc.poll() is None and _url:
+            return _url
+        url = _launch(say)
+    threading.Thread(target=_watch, daemon=True).start()
+    return url
+
+
+def stop_proc():
+    global _proc
+    if _proc:
+        try:
+            _proc.terminate()
+            _proc.wait(10)
+        except Exception:
+            try:
+                _proc.kill()
+            except Exception:
+                pass
+        _proc = None
+
+
+def stop():
+    global _want, _url
+    with _lock:
+        _want = False
+        stop_proc()
+        _url = ""
+    db.log("info", "밖에서 접속 끔")
+
+
+def status():
+    alive = bool(_proc and _proc.poll() is None and _url)
+    return {"running": alive, "url": _url if alive else "", "go_url": _go_url if alive else "", "error": _error}

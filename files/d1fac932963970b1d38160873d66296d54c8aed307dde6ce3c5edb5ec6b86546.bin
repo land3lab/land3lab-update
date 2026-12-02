@@ -1,0 +1,263 @@
+"""SQLite 저장소: 원고(posts), 발행 대기열(queue), 기록(logs).
+
+발행 대기열은 (동네 번호, 채널, 버전)마다 하나씩 있다. 버전마다 별도의 발행 목록이므로
+기존형·개발 분석형·이름 이야기형을 동시에 또는 차례로 예약할 수 있고, 각 버전의 게시 기록이 따로 남는다.
+"""
+import json
+import sqlite3
+import threading
+from datetime import datetime
+
+from . import config
+
+CHANNELS = ("naver", "instagram")
+VERSIONS = {
+    "v1": "① 기존형",
+    "v2": "② 개발 분석형",
+    "v3": "③ 이름 이야기형",
+}
+
+_local = threading.local()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS neighborhoods (
+    seq INTEGER PRIMARY KEY,
+    district TEXT NOT NULL DEFAULT '',
+    dong TEXT NOT NULL DEFAULT '',
+    project TEXT NOT NULL DEFAULT '',
+    blog_image TEXT NOT NULL DEFAULT '',
+    insta_image TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS posts (
+    seq INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    version TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
+    edited INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (seq, channel, version)
+);
+CREATE TABLE IF NOT EXISTS queue (
+    seq INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    version TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    scheduled_at TEXT,
+    done_at TEXT,
+    url TEXT,
+    error TEXT,
+    repost INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (seq, channel, version)
+);
+CREATE TABLE IF NOT EXISTS logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    seq INTEGER,
+    channel TEXT,
+    level TEXT NOT NULL,
+    message TEXT NOT NULL
+);
+"""
+
+# 대기열 상태
+WAITING, SCHEDULED, RUNNING, DONE, FAILED = "waiting", "scheduled", "running", "done", "failed"
+
+
+def now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def conn(path=None):
+    c = getattr(_local, "conn", None)
+    if c is None or getattr(_local, "path", None) != (path or config.DB_PATH):
+        p = path or config.DB_PATH
+        p.parent.mkdir(parents=True, exist_ok=True)
+        c = sqlite3.connect(p, timeout=30)
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA journal_mode=WAL")
+        _migrate(c)
+        c.executescript(SCHEMA)
+        _local.conn, _local.path = c, p
+    return c
+
+
+def _migrate(c):
+    """v2.0 대기열(동네·채널마다 1개)을 버전별 대기열로 옮긴다. 게시 기록은 그대로 유지."""
+    cols = {r[1]: r[5] for r in c.execute("PRAGMA table_info(queue)").fetchall()}
+    if cols and cols.get("version", 0) > 0:
+        if "repost" not in cols:   # v3.5: 다시 올리기 표시
+            with c:
+                c.execute("ALTER TABLE queue ADD COLUMN repost INTEGER NOT NULL DEFAULT 0")
+        if "attempts" not in cols:   # v3.8: 연속 실패 횟수 (자동 재시도)
+            with c:
+                c.execute("ALTER TABLE queue ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        return
+    if not cols:
+        return
+    with c:
+        c.execute("ALTER TABLE queue RENAME TO queue_old")
+        c.executescript(SCHEMA)
+        c.execute("INSERT OR IGNORE INTO queue(seq, channel, version, status, scheduled_at, done_at, url, error) "
+                  "SELECT seq, channel, version, status, scheduled_at, done_at, url, error FROM queue_old")
+        c.execute("INSERT OR IGNORE INTO queue(seq, channel, version) SELECT seq, channel, version FROM posts")
+        c.execute("DROP TABLE queue_old")
+
+
+def rows(sql, args=()):
+    return [dict(r) for r in conn().execute(sql, args).fetchall()]
+
+
+def one(sql, args=()):
+    r = conn().execute(sql, args).fetchone()
+    return dict(r) if r else None
+
+
+def execute(sql, args=()):
+    c = conn()
+    with c:
+        return c.execute(sql, args)
+
+
+def log(level, message, seq=None, channel=None):
+    execute("INSERT INTO logs(ts, seq, channel, level, message) VALUES (?,?,?,?,?)",
+            (now(), seq, channel, level, message))
+
+
+# ---------- 원고 ----------
+
+def upsert_neighborhood(seq, district="", dong="", project="", blog_image="", insta_image=""):
+    """빈 값은 기존 값을 지우지 않는다."""
+    execute("INSERT INTO neighborhoods(seq, district, dong, project, blog_image, insta_image) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(seq) DO UPDATE SET "
+            "district=COALESCE(NULLIF(excluded.district,''), district), dong=COALESCE(NULLIF(excluded.dong,''), dong), "
+            "project=COALESCE(NULLIF(excluded.project,''), project), "
+            "blog_image=COALESCE(NULLIF(excluded.blog_image,''), blog_image), "
+            "insta_image=COALESCE(NULLIF(excluded.insta_image,''), insta_image)",
+            (seq, district, dong, project, blog_image, insta_image))
+
+
+def recover_interrupted():
+    """발행 도중 프로그램이 꺼진 글.
+    블로그: 5분 뒤 다시 시도 (블로그에 같은 제목이 이미 있으면 다시 올리지 않고 완료로 기록되므로 안전).
+    인스타: 올라갔는지 확인할 방법이 없어 '확인 필요'로 남긴다 (같은 글 두 번 방지)."""
+    from datetime import datetime, timedelta
+    at = (datetime.now() + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+    n1 = execute("UPDATE queue SET status='scheduled', scheduled_at=?, error='발행 도중 프로그램이 종료되어 다시 시도합니다.', "
+                 "repost=CASE WHEN repost=1 THEN 0 ELSE 2 END WHERE status='running' AND channel='naver'", (at,)).rowcount
+    n2 = execute("UPDATE queue SET status='failed', error='발행 도중 프로그램이 종료됨: 인스타에 올라갔는지 "
+                 "확인한 뒤 [이미 올라감] 또는 [지금 올리기]를 눌러 주세요.' WHERE status='running'").rowcount
+    if n1 or n2:
+        from . import notify
+        notify.send("PC 프로그램이 발행 도중 꺼졌다 다시 켜졌어요",
+                    f"블로그 {n1}건은 5분 뒤 자동으로 다시 시도합니다." + (f" 인스타 {n2}건은 확인이 필요합니다." if n2 else ""),
+                    urgent=bool(n2))
+    if n1:
+        log("warn", f"발행 도중 종료된 블로그 글 {n1}건을 5분 뒤 다시 시도합니다.")
+    if n2:
+        log("warn", f"발행 도중 종료된 인스타 글 {n2}건을 확인 필요로 표시했습니다.")
+    return n1 + n2
+
+
+def mark_done_manually(seq, channel, version, url=""):
+    mark(seq, channel, version, DONE, done_at=now(), url=url or None, error=None)
+    log("info", f"{VERSIONS[version]} 직접 완료로 표시", seq, channel)
+
+
+def upsert_post(seq, channel, version, title, body, tags="", keep_edited=True):
+    """가져오기로 원고를 넣는다. 사용자가 고친 원고(edited=1)는 덮어쓰지 않는다."""
+    existing = one("SELECT edited FROM posts WHERE seq=? AND channel=? AND version=?", (seq, channel, version))
+    if existing and existing["edited"] and keep_edited:
+        return False
+    execute("INSERT INTO posts(seq, channel, version, title, body, tags, edited) VALUES (?,?,?,?,?,?,0) "
+            "ON CONFLICT(seq, channel, version) DO UPDATE SET title=excluded.title, body=excluded.body, "
+            "tags=excluded.tags, edited=0",
+            (seq, channel, version, title, body, tags))
+    execute("INSERT OR IGNORE INTO queue(seq, channel, version) VALUES (?,?,?)", (seq, channel, version))
+    return True
+
+
+def edit_post(seq, channel, version, title, body, tags):
+    execute("UPDATE posts SET title=?, body=?, tags=?, edited=1 WHERE seq=? AND channel=? AND version=?",
+            (title, body, tags, seq, channel, version))
+
+
+def get_post(seq, channel, version=None):
+    version = version or "v1"
+    p = one("SELECT * FROM posts WHERE seq=? AND channel=? AND version=?", (seq, channel, version))
+    if p is None:  # 선택한 버전이 없으면 있는 버전 중 첫 번째
+        p = one("SELECT * FROM posts WHERE seq=? AND channel=? ORDER BY version LIMIT 1", (seq, channel))
+    if p:
+        n = one("SELECT * FROM neighborhoods WHERE seq=?", (seq,)) or {}
+        for k in ("district", "dong", "project", "blog_image", "insta_image"):
+            p[k] = n.get(k, "")
+    return p
+
+
+def available_versions(seq, channel):
+    return [r["version"] for r in rows("SELECT version FROM posts WHERE seq=? AND channel=? ORDER BY version",
+                                       (seq, channel))]
+
+
+def overview():
+    """대시보드 목록: 동네별로 {채널: {버전: 대기열}} 로 묶는다."""
+    hoods = {r["seq"]: {**r, "naver": {}, "instagram": {}}
+             for r in rows("SELECT * FROM neighborhoods ORDER BY seq")}
+    for q in rows("SELECT * FROM queue ORDER BY seq, version"):
+        h = hoods.setdefault(q["seq"], {"seq": q["seq"], "district": "", "dong": "", "naver": {}, "instagram": {}})
+        h[q["channel"]][q["version"]] = q
+    return [hoods[k] for k in sorted(hoods)]
+
+
+# ---------- 대기열 ----------
+
+def mark(seq, channel, version, status, **fields):
+    sets = ["status=?"]
+    args = [status]
+    for k, v in fields.items():
+        sets.append(f"{k}=?")
+        args.append(v)
+    args += [seq, channel, version]
+    execute(f"UPDATE queue SET {', '.join(sets)} WHERE seq=? AND channel=? AND version=?", args)
+
+
+def get_queue(seq, channel, version):
+    return one("SELECT * FROM queue WHERE seq=? AND channel=? AND version=?", (seq, channel, version))
+
+
+# queue.repost 값: 0 = 보통 예약, 1 = 이미 올린 글 다시 올리기(블로그 중복 확인 생략), 2 = 직접 시각을 정한 예약·지금 올리기
+REPOST_FORCE, REPOST_MANUAL = 1, 2
+
+
+def set_repost(seq, channel, version, at):
+    """완료된 글을 다시 올리도록 예약한다. 이전 게시물 주소는 기록(logs)에 남긴다."""
+    q = get_queue(seq, channel, version)
+    if q and q["status"] == DONE:
+        log("info", f"{VERSIONS[version]} 다시 올리기 예약 (이전 주소: {q['url'] or '없음'})", seq, channel)
+    flag = REPOST_FORCE if q and q["status"] == DONE else REPOST_MANUAL
+    execute("UPDATE queue SET status='scheduled', scheduled_at=?, done_at=NULL, url=NULL, error=NULL, repost=? "
+            "WHERE seq=? AND channel=? AND version=?", (at, flag, seq, channel, version))
+
+
+def is_done(seq, channel, version):
+    q = get_queue(seq, channel, version)
+    return bool(q and q["status"] == DONE)
+
+
+def due_items(now_str):
+    return rows("SELECT * FROM queue WHERE status='scheduled' AND scheduled_at <= ? "
+                "ORDER BY scheduled_at, version, seq", (now_str,))
+
+
+def done_today(channel, version, today):
+    return one("SELECT COUNT(*) AS n FROM queue WHERE channel=? AND version=? AND status='done' "
+               "AND substr(done_at,1,10)=?", (channel, version, today))["n"]
+
+
+def recent_logs(limit=200):
+    return rows("SELECT * FROM logs ORDER BY id DESC LIMIT ?", (limit,))
+
+
+def dump_json(obj):
+    return json.dumps(obj, ensure_ascii=False)

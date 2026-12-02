@@ -1,0 +1,19 @@
+{
+  "_설명": "네이버 스마트에디터 화면 요소. 네이버가 화면을 바꾸면 여기만 고치면 됩니다. 각 항목은 위에서부터 차례로 시도합니다.",
+  "write_url": "https://blog.naver.com/PostWriteForm.naver?blogId={blog_id}",
+  "login_url": "https://nid.naver.com/nidlogin.login?url=https%3A%2F%2Fblog.naver.com%2F{blog_id}",
+  "popup_cancel": [".se-popup-button-cancel", "button:has-text('취소')"],
+  "help_close": [".se-help-panel-close-button", "button.se-help-close"],
+  "title": [".se-documentTitle .se-text-paragraph", ".se-title-text .se-text-paragraph", "[placeholder='제목']"],
+  "body": [".se-component.se-text .se-text-paragraph", ".se-main-container .se-text-paragraph"],
+  "image_button": ["button.se-image-toolbar-button", "button[data-name='image']", "button:has-text('사진')"],
+  "image_component": [".se-component.se-image", ".se-image-resource"],
+  "ai_toggle": [".se-image-ai-toggle", "button:has-text('AI 활용')", "label:has-text('AI 활용')", "text=AI 활용 설정"],
+  "ai_toggle_on_attr": ["aria-checked=true", "aria-pressed=true", "class*=active", "class*=on"],
+  "publish_open": ["button[class*='publish_btn']", "button:has-text('발행')"],
+  "category_open": ["button[class*='selectbox_button']", "button[aria-label*='카테고리']"],
+  "category_item": ["span[class*='text']:text-is('{category}')", "label:has-text('{category}')", "li:has-text('{category}')"],
+  "tag_input": ["#tag-input", "input[placeholder*='태그']"],
+  "publish_confirm": ["button[class*='confirm_btn']", "div[class*='layer'] button:has-text('발행')"],
+  "post_url_pattern": "blog.naver.com/{blog_id}/\\d+|logNo=\\d+"
+}

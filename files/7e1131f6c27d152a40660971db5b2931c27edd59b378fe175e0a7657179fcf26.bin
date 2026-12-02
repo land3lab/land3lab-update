@@ -1,0 +1,707 @@
+"use strict";
+const UI_VERSION = "4.1";   // server.py VERSION과 같아야 함
+const TOKEN = document.querySelector('meta[name="app-token"]').content;
+const CH = { naver: "네이버 블로그", instagram: "인스타그램" };
+const STATUS = { waiting: "대기", scheduled: "예약", running: "발행 중", done: "완료", failed: "실패·확인 필요" };
+let S = null;            // 서버 상태
+let lastGrid = "";
+let settingsFilled = false;
+let plansFilled = false;
+let gridVersion = "v1";
+const ed = { seq: null, channel: "naver", version: "v1" };
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const vname = (v) => S.versions[v] || v;
+
+async function api(path, body) {
+  const opt = { headers: { "X-App-Token": TOKEN } };
+  if (body !== undefined) {
+    opt.method = "POST";
+    opt.headers["Content-Type"] = "application/json";
+    opt.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opt);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `오류 (${r.status})`);
+  return data;
+}
+
+function toast(msg, bad = false) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = "toast" + (bad ? " bad" : "");
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => t.classList.add("hidden"), bad ? 7000 : 3500);
+}
+
+async function act(path, body, after) {
+  $("#errbox").classList.add("hidden");
+  try {
+    const r = await api(path, body);
+    if (r.message) toast(r.message);
+    if (after) after(r);
+    await refresh();
+    return r;
+  } catch (e) {
+    const msg = e.message || "알 수 없는 오류입니다. [기록] 탭을 확인해 주세요.";
+    toast(msg, true);
+    // 알림은 몇 초 뒤 사라지므로, 읽고 캡처할 수 있게 화면 위에 남겨 둔다
+    $("#errText").textContent = msg;
+    $("#errbox").classList.remove("hidden");
+  }
+}
+$("#errClose").addEventListener("click", () => $("#errbox").classList.add("hidden"));
+
+// ---------- 탭 ----------
+function showTab(name) {
+  $$("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
+  $$(".tab").forEach((t) => t.classList.toggle("on", t.id === "tab-" + name));
+  if (name === "logs") loadLogs();
+  if (name === "edit" && ed.seq == null && S?.items.length) openPost(S.items[0].seq);
+  try { localStorage.setItem("tab", name); } catch (e) {}
+}
+$("#tabs").addEventListener("click", (e) => e.target.dataset.tab && showTab(e.target.dataset.tab));
+document.addEventListener("click", (e) => {
+  const g = e.target.closest("[data-goto]");
+  if (g) { e.preventDefault(); showTab(g.dataset.goto); }
+});
+
+// ---------- 상태 ----------
+let lastOk = null;
+function renderSync() {
+  lastOk = new Date();
+  const id = S.identity || {};
+  const run = S.config.running ? (S.config.paused_channels.length ? "일부 멈춤" : "자동 발행 켜짐") : "자동 발행 꺼짐";
+  $("#syncBar").className = "sync-bar" + (S.config.paused_channels.length ? " warn" : "");
+  $("#syncBar").innerHTML = `<span>● PC와 실시간 연결</span><span>PC: <b>${esc(id.pc || "")}</b></span>` +
+    `<span>폴더: ${esc((id.folder || "").split(/[\\/]/).slice(-2).join("\\"))}</span><span>프로그램 시작 ${esc((id.started || "").slice(5, 16))}</span>` +
+    `<span>${run}</span><span>${lastOk.toLocaleTimeString("ko-KR")} 확인</span>`;
+}
+
+async function refresh() {
+  try {
+    S = await api("/api/state");
+  } catch (e) {
+    $("#banner").className = "banner bad";
+    $("#banner").innerHTML = S?.remote || location.hostname !== "127.0.0.1"
+      ? `<b>PC와 연결이 끊겼어요</b>PC가 꺼졌거나 절전 상태이거나, LAND3LAB 프로그램(검은 창)이 꺼졌을 수 있어요. 이 화면은 PC와 다시 연결되면 자동으로 최신 상태로 바뀝니다.`
+      : `<b>프로그램과 연결되지 않습니다</b>검은 실행 창이 닫혔다면 02_START.cmd를 다시 실행하세요.`;
+    $("#syncBar").className = "sync-bar bad";
+    $("#syncBar").textContent = `PC 연결 끊김 · 마지막 확인 ${lastOk ? lastOk.toLocaleTimeString("ko-KR") : "-"}`;
+    return;
+  }
+  renderSync();
+  if (S.version !== UI_VERSION) {
+    // 화면 파일은 새것인데 뒤에서 예전 프로그램이 돌고 있는 경우
+    $("#banner").className = "banner bad";
+    $("#banner").innerHTML = `<b>예전 프로그램(v${esc(S.version)})이 아직 실행 중입니다</b>` +
+      `검은 창을 모두 닫고 02_START.cmd를 다시 실행하세요. 그래도 같으면 PC를 다시 시작한 뒤 실행하세요.`;
+    return;
+  }
+  renderTop();
+  renderBanner();
+  renderAlerts();
+  renderCards();
+  renderUpcoming();
+  renderGridVersion();
+  renderGrid();
+  renderPlans();
+  renderSched();
+  renderMobile();
+  renderNotify();
+  renderUpdate();
+  renderInstaConn();
+  renderSteps();
+  if (!settingsFilled) fillSettings();
+}
+
+const isPaused = (ch, v) => S.config.paused_channels.includes(`${ch}:${v}`) || S.config.paused_channels.includes(ch);
+const trackName = (t) => { const [c, v] = t.split(":"); return v ? `${CH[c]} ${vname(v)}` : CH[c]; };
+
+function renderTop() {
+  const on = S.config.running;
+  const paused = S.config.paused_channels;
+  const st = $("#runState");
+  st.textContent = on ? (paused.length ? `일부 멈춤: ${paused.map(trackName).join(", ")}` : "자동 발행 중") : "멈춤";
+  st.className = "pill" + (on ? (paused.length ? " failed" : " on") : "");
+  const b = $("#runBtn");
+  b.textContent = on ? "자동 발행 멈추기" : "자동 발행 시작";
+  b.className = on ? "" : "primary";
+  b.title = on ? "" : (S.can_start[0] ? "" : S.can_start[1]);
+}
+
+function renderBanner() {
+  const j = S.jobs.current || S.jobs.last;
+  const el = $("#banner");
+  if (!j) { el.className = "banner hidden"; return; }
+  const running = !!S.jobs.current;
+  const bad = !running && j.ok === false;
+  el.className = "banner" + (bad ? " bad" : "");
+  const head = running ? `진행 중: ${j.name}` : bad ? `중단됨: ${j.name}` : `완료: ${j.name}`;
+  el.innerHTML = `<b>${esc(head)}</b>${bad ? esc(j.error) : ""}<pre>${esc(j.messages.slice(-12).join("\n"))}</pre>`;
+}
+
+const cnt = (ch, v, status) => S.counts[`${ch}:${v}:${status}`] || 0;
+const cntAll = (ch, status) => Object.keys(S.versions).reduce((a, v) => a + cnt(ch, v, status), 0);
+
+function renderCards() {
+  const total = S.items.length;
+  const cards = ["naver", "instagram"].map((ch) => {
+    const rows = Object.keys(S.versions).map((v) => {
+      const done = cnt(ch, v, "done"), sch = cnt(ch, v, "scheduled"), fail = cnt(ch, v, "failed");
+      const nx = S.next[`${ch}:${v}`];
+      const paused = isPaused(ch, v);
+      return `<div class="vrow"><span class="vname">${esc(vname(v))}</span>
+        <span class="bar"><i style="width:${total ? (done / total) * 100 : 0}%"></i></span>
+        <span class="vnum">${done}/${total}</span>
+        <span class="vsub">${sch ? `예약 ${sch} · 다음 ${nx.seq}번 ${nx.scheduled_at.slice(5, 16)}` : "예약 없음"}${fail ? ` · <b class="bad">확인 ${fail}</b>` : ""}${paused ? ' · <b class="bad">멈춤</b>' : ""}</span></div>`;
+    }).join("");
+    return `<div class="card wide"><h3>${CH[ch]} <span>발행 ${cntAll(ch, "done")}편</span></h3>${rows}</div>`;
+  });
+  const im = S.images;
+  cards.push(im.folder_ok && im.naver
+    ? `<div class="card"><h3>사진 연결</h3>
+        <div class="big">${im.naver}<small> / ${im.total} 블로그</small></div>
+        <div class="sub">인스타 ${im.instagram} / ${im.total}장${im.instagram < im.total ? ' · <b class="bad">인스타 사진 부족</b>' : ""}</div></div>`
+    : `<div class="card empty-card"><h3>사진 연결</h3><div class="big warn">연결 안 됨</div>
+        <div class="sub">블로그는 멈추지 않고 인스타용 정사각형 사진으로 대신 올립니다. 가로 사진을 쓰려면 폴더를 연결하세요.</div>
+        <button class="small primary" data-goto="start">사진 폴더 연결하기</button></div>`);
+  $("#cards").innerHTML = cards.join("");
+}
+
+// 확인이 필요한 것 (실패·멈춤·연결 문제)을 맨 위에 모아서 보여 준다
+function renderAlerts() {
+  const out = [];
+  const paused = S.config.paused_channels;
+  const failed = [];
+  for (const it of S.items) for (const ch of ["naver", "instagram"]) for (const [v, q] of Object.entries(it[ch]))
+    if (q.status === "failed") failed.push({ it, ch, v, q, key: `${it.seq}:${ch}:${v}` });
+  if (paused.length) {
+    const btns = paused.map((k) => `<button class="small" data-resume="${esc(k)}">${esc(trackName(k))} 멈춤 풀기</button>`).join(" ");
+    out.push(`<div class="alert bad"><div><b>${paused.map(trackName).map(esc).join(", ")} 자동 발행이 멈춰 있어요.</b>
+      ${failed.length ? "아래 실패한 글을 확인하고 [다시 시도]를 누르거나, 문제를 해결했다면 [멈춤 풀기]를 누르세요." : "확인할 글은 없어요. 문제를 해결했다면 [멈춤 풀기]를 누르세요."}
+      그때까지 이 목록의 예약 글은 올라가지 않아요.</div><div class="row wrap">${btns}</div></div>`);
+  }
+  if (failed.length) {
+    out.push(`<div class="alert bad list"><b>확인이 필요한 글 ${failed.length}건</b>${failed.slice(0, 5).map((f) => `
+      <div class="arow"><span>${String(f.it.seq).padStart(2, "0")} ${esc(f.it.dong)} · ${CH[f.ch]} ${esc(vname(f.v))}</span>
+        <span class="err">${esc(f.q.error || "")}</span>
+        <span class="btns"><button class="small primary" data-retry="${f.key}">다시 시도</button>
+        <button class="small ghost" data-markdone="${f.key}">이미 올라감</button></span></div>`).join("")}
+      ${failed.length > 5 ? `<a href="#" data-goto="sched">나머지 ${failed.length - 5}건 보기</a>` : ""}</div>`);
+  }
+  const scheduledInsta = cntAll("instagram", "scheduled");
+  if (scheduledInsta && !(S.config.instagram.has_token && S.config.instagram.image_url_template))
+    out.push(`<div class="alert warn"><b>인스타 예약이 있지만 연결이 끝나지 않았어요.</b> <a href="#" data-goto="settings">연결 설정</a>에서 토큰과 사진 올리기를 마쳐 주세요.</div>`);
+  if (!S.config.running && (cntAll("naver", "scheduled") + scheduledInsta))
+    out.push(`<div class="alert info"><b>예약은 되어 있지만 자동 발행이 꺼져 있어요.</b> 오른쪽 위 [자동 발행 시작]을 눌러야 예약 시각에 올라갑니다.</div>`);
+  const html = out.join("");
+  if ($("#alerts").innerHTML !== html) $("#alerts").innerHTML = html;
+}
+
+function renderUpcoming() {
+  const rows = [];
+  for (const it of S.items) for (const ch of ["naver", "instagram"]) for (const [v, q] of Object.entries(it[ch]))
+    if (q.status === "scheduled" && q.scheduled_at) rows.push({ it, ch, v, at: q.scheduled_at });
+  rows.sort((a, b) => a.at.localeCompare(b.at));
+  const today = ymd(new Date());
+  const head = `<div class="panel-head"><h2>다음 발행</h2><a href="#" data-goto="sched">예약 전체 보기 (${rows.length}건)</a></div>`;
+  const body = rows.length ? `<ol class="up">${rows.slice(0, 6).map((r) => {
+      const paused = isPaused(r.ch, r.v);
+      const day = r.at.slice(0, 10) === today ? "오늘" : r.at.slice(5, 10).replace("-", "/");
+      return `<li class="${paused ? "paused" : ""}"><time>${day} ${r.at.slice(11, 16)}</time>
+        <span class="tag ${r.ch}">${r.ch === "naver" ? "블로그" : "인스타"}</span>
+        <span>${String(r.it.seq).padStart(2, "0")} ${esc(r.it.dong)}</span><small>${esc(vname(r.v))}${paused ? " · 멈춤" : ""}</small></li>`;
+    }).join("")}</ol>`
+    : `<p class="empty">예약된 글이 없습니다. <a href="#" data-goto="start">예약하기</a></p>`;
+  const html = head + body;
+  if ($("#upcoming").innerHTML !== html) $("#upcoming").innerHTML = html;
+}
+
+function renderGridVersion() {
+  const box = $("#gridVersion");
+  const html = Object.entries(S.versions).map(([v, n]) => `<button data-gv="${v}" class="${v === gridVersion ? "on" : ""}">${esc(n)}</button>`).join("");
+  if (box.innerHTML !== html) box.innerHTML = html;
+}
+$("#gridVersion").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-gv]");
+  if (b) { gridVersion = b.dataset.gv; lastGrid = ""; renderGridVersion(); renderGrid(); }
+});
+
+function chCell(it, ch) {
+  const q = it[ch][gridVersion];
+  if (!q) return `<span class="muted">원고 없음</span>`;
+  const key = `${it.seq}:${ch}:${gridVersion}`;
+  let extra = "";
+  const paused = isPaused(ch, gridVersion);
+  const nowBtn = `<button class="small primary now" data-now="${key}">지금 올리기</button>`;
+  if (q.status === "scheduled" && q.scheduled_at) extra = `<span class="when">${q.scheduled_at.slice(5, 16).replace("-", "/")}${paused ? " · 멈춤" : ""}</span>${nowBtn}<button class="link" data-cancel="${key}">해제</button>`;
+  if (q.status === "waiting") extra = `${nowBtn}<button class="link" data-repost="${key}">예약하기</button>`;
+  if (q.status === "done") extra = (q.url ? `<a href="${esc(q.url)}" target="_blank" rel="noopener">게시물 보기</a>` : `<span class="when">${esc((q.done_at || "").slice(5, 16))}</span>`) +
+    `<button class="link" data-repost="${key}">다시 올리기</button>`;
+  let err = "";
+  if (q.status === "failed") {
+    err = `<div class="err">${esc(q.error || "")}</div>
+      <div class="line"><button class="small primary" data-now="${key}">지금 올리기</button>
+      <button class="small" data-retry="${key}">다시 시도</button>
+      <button class="small ghost" data-markdone="${key}">이미 올라감</button>
+      <button class="link" data-cancel="${key}">예약 해제</button></div>`;
+  }
+  // 다른 버전 발행 여부 표시
+  const others = Object.keys(S.versions).filter((v) => v !== gridVersion && it[ch][v]?.status === "done")
+    .map((v) => `<span class="dot" title="${esc(vname(v))} 발행 완료">${esc(vname(v)).slice(0, 1)}</span>`).join("");
+  const pill = q.status === "scheduled" && paused ? `<span class="pill failed">멈춤</span>` : `<span class="pill ${q.status}">${STATUS[q.status]}</span>`;
+  return `<div class="ch"><div class="line">${pill}${extra}${others}</div>${err}</div>`;
+}
+
+function renderGrid() {
+  const f = $("#filter").value.trim(), sf = $("#statusFilter").value;
+  const items = S.items.filter((it) =>
+    (!f || `${it.district}${it.dong}${it.project || ""}`.includes(f)) &&
+    (!sf || it.naver[gridVersion]?.status === sf || it.instagram[gridVersion]?.status === sf));
+  const key = JSON.stringify([items, gridVersion]);
+  if (key === lastGrid) return;
+  lastGrid = key;
+  $("#emptyHint").classList.toggle("hidden", S.items.length > 0);
+  $("#grid tbody").innerHTML = items.map((it) => `<tr>
+    <td class="seq">${String(it.seq).padStart(2, "0")}</td>
+    <td class="dong"><b>${esc(it.dong)}</b><small>${esc(it.district)}${it.project ? " · " + esc(it.project) : ""}</small></td>
+    <td data-label="블로그">${chCell(it, "naver")}</td><td data-label="인스타">${chCell(it, "instagram")}</td>
+    <td class="act"><button class="small ghost" data-edit="${it.seq}">원고 보기</button></td></tr>`).join("");
+}
+$("#filter").addEventListener("input", () => { lastGrid = ""; renderGrid(); });
+$("#statusFilter").addEventListener("change", () => { lastGrid = ""; renderGrid(); });
+
+function keyToItem(k) { const [seq, channel, version] = k.split(":"); return { seq: +seq, channel, version }; }
+function cancelOne(k) { act("/api/schedule/cancel", { items: [keyToItem(k)] }); }
+function resetOne(k) {
+  const it = keyToItem(k);
+  if (confirm(`${it.seq}번 ${CH[it.channel]} ${vname(it.version)}의 발행 기록을 지울까요?\n게시물 자체는 지워지지 않습니다. 블로그·인스타에서 직접 지운 경우에만 사용하세요. 다시 예약하면 또 올라갑니다.`))
+    act("/api/record/reset", it);
+}
+
+function repostOne(k) {
+  const it = keyToItem(k);
+  const d = new Date(Date.now() + 10 * 60000);
+  const def = `${ymd(d)} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const it2 = S.items.find((x) => x.seq === it.seq);
+  const done = it2?.[it.channel]?.[it.version]?.status === "done";
+  const at = prompt(`${String(it.seq).padStart(2, "0")} ${it2 ? it2.dong : ""} · ${CH[it.channel]} ${vname(it.version)}을(를) ${done ? "다시 올립니다" : "예약합니다"}.\n언제 올릴까요? (예: ${def})`, def);
+  if (at) act("/api/repost", { ...it, at });
+}
+
+function onRowAction(e) {
+  const t = e.target;
+  if (t.dataset.repost) { repostOne(t.dataset.repost); return true; }
+  if (t.dataset.now) {
+    const it = keyToItem(t.dataset.now);
+    if (confirm(`${String(it.seq).padStart(2, "0")}번 ${CH[it.channel]} ${vname(it.version)}을(를) 지금 바로 올릴까요?\n(예약 시각·하루 한 편 제한과 상관없이 올립니다)`))
+      act("/api/publish_now", it);
+    return true;
+  }
+  if (t.dataset.resume) { act("/api/resume", { key: t.dataset.resume }); return true; }
+  if (t.dataset.retry) { const [s, c, v] = t.dataset.retry.split(":"); act("/api/retry", { seq: +s, channel: c, version: v }); return true; }
+  if (t.dataset.markdone) {
+    const [s, c, v] = t.dataset.markdone.split(":");
+    const url = prompt("블로그·인스타에 이미 올라가 있다면 게시물 주소를 붙여넣으세요 (비워도 됩니다). 이 글은 다시 올리지 않습니다.", "");
+    if (url !== null) act("/api/mark_done", { seq: +s, channel: c, version: v, url });
+    return true;
+  }
+  return false;
+}
+$("#alerts").addEventListener("click", onRowAction);
+
+$("#grid").addEventListener("click", (e) => {
+  const t = e.target;
+  if (onRowAction(e)) return;
+  if (t.dataset.cancel) cancelOne(t.dataset.cancel);
+  if (t.dataset.reset) resetOne(t.dataset.reset);
+  if (t.dataset.edit) { ed.version = gridVersion; showTab("edit"); openPost(+t.dataset.edit, true); }
+});
+
+// ---------- 버전별 예약 ----------
+function renderPlans() {
+  const tb = $("#planRows");
+  if (!plansFilled) {
+    const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1);
+    tb.innerHTML = Object.entries(S.versions).map(([v, n]) => {
+      const c = S.config.schedule[v] || {};
+      return `<tr data-plan="${v}">
+        <td class="p-head"><label class="chk"><input type="checkbox" class="p-on" ${v === "v1" ? "checked" : ""}> <b>${esc(n)}</b></label></td>
+        <td data-label="시작 번호"><input type="number" class="p-start num" min="1" max="50" value="${c.start_seq || 1}"></td>
+        <td data-label="기간"><input type="number" class="p-days num" min="1" max="50" value="${c.days || 50}"><span class="muted">일</span></td>
+        <td data-label="시작 날짜"><input type="date" class="p-date" value="${ymd(tomorrow)}"></td>
+        <td data-label="네이버 시각"><input type="time" class="p-naver" value="${c.naver_time || "09:00"}"></td>
+        <td data-label="인스타 시각"><input type="time" class="p-insta" value="${c.insta_time || "18:00"}"></td>
+        <td data-label="현재" class="p-stat"></td>
+        <td data-label="함께 올릴 글"><label class="chk small-chk" title="시작 번호보다 앞인데 아직 안 올린 글(대기)을 먼저 올립니다"><input type="checkbox" class="p-skipped" checked> 앞 번호 안 올린 글</label>
+          <label class="chk small-chk" title="체크하면 이미 올린 글(완료)도 번호 순서대로 다시 올립니다"><input type="checkbox" class="p-repost"> 이미 올린 글도</label></td>
+        <td class="act"><button class="small ghost" data-clearv="${v}">이 버전 예약 해제</button></td></tr>`;
+    }).join("");
+    plansFilled = true;
+  }
+  $$("#planRows tr").forEach((tr) => {
+    const v = tr.dataset.plan;
+    tr.querySelector(".p-stat").innerHTML = ["naver", "instagram"].map((ch) =>
+      `<div class="muted">${ch === "naver" ? "블로그" : "인스타"} 완료 ${cnt(ch, v, "done")} · 예약 ${cnt(ch, v, "scheduled")}</div>`).join("");
+    tr.classList.toggle("off", !tr.querySelector(".p-on").checked);
+  });
+  updatePlanPreview();
+}
+
+function readPlans() {
+  return $$("#planRows tr").filter((tr) => tr.querySelector(".p-on").checked).map((tr) => ({
+    version: tr.dataset.plan,
+    start_seq: +tr.querySelector(".p-start").value || 1,
+    days: +tr.querySelector(".p-days").value || 1,
+    start_date: tr.querySelector(".p-date").value,
+    naver_time: tr.querySelector(".p-naver").value,
+    insta_time: tr.querySelector(".p-insta").value,
+    repost: tr.querySelector(".p-repost").checked,
+    include_skipped: tr.querySelector(".p-skipped").checked,
+  }));
+}
+
+function updatePlanPreview() {
+  const plans = readPlans();
+  const chans = [$("#chNaver").checked && "블로그", $("#chInsta").checked && "인스타"].filter(Boolean).join("·") || "채널 없음";
+  if (!plans.length) { $("#schPreview").textContent = "예약할 버전에 체크하세요."; return; }
+  // 서버와 같은 기준: 그 버전에서 처음 올린 글 이후, 시작 번호 앞인데 아직 대기인 글
+  const skippedOf = (v, start) => {
+    const chans = [$("#chNaver").checked && "naver", $("#chInsta").checked && "instagram"].filter(Boolean);
+    const out = new Set();
+    for (const c of chans) {
+      const firstDone = Math.min(...S.items.filter((it) => it[c][v]?.status === "done").map((it) => it.seq), 999);
+      S.items.forEach((it) => { if (it.seq > firstDone && it.seq < start && it[c][v]?.status === "waiting") out.add(it.seq); });
+    }
+    return [...out].sort((a, b) => a - b);
+  };
+  $("#schPreview").innerHTML = plans.map((p) => {
+    const sk = p.include_skipped ? skippedOf(p.version, p.start_seq) : [];
+    const end = new Date(p.start_date + "T00:00:00"); end.setDate(end.getDate() + p.days - 1);
+    return `• <b>${esc(vname(p.version))}</b>: ${sk.length ? `앞 번호 안 올린 글(${sk.slice(0, 8).join("·")}${sk.length > 8 ? "…" : ""}번) 먼저, 이어서 ` : ""}${p.start_seq}번부터 ${p.repost ? "<b>이미 올린 글 포함</b>" : "미발행"} 원고 ${p.days}편, ${p.start_date} ~ ${ymd(end)} 매일 (${chans}) 블로그 ${p.naver_time} / 인스타 ${p.insta_time}`;
+  }).join("<br>") + (plans.some((p) => p.repost) ? "<br>'이미 올린 글도'에 체크한 버전은 완료된 글도 다시 올립니다." : "<br>이미 그 버전으로 발행한 원고는 건너뜁니다. 다시 올리려면 '이미 올린 글도'에 체크하세요.");
+}
+$("#planRows").addEventListener("input", () => { renderPlans(); });
+$("#planRows").addEventListener("click", (e) => {
+  const v = e.target.dataset.clearv;
+  if (v && confirm(`${vname(v)}의 남은 예약을 모두 해제할까요? 발행 완료 기록은 그대로입니다.`)) act("/api/schedule/clear", { version: v });
+});
+["chNaver", "chInsta"].forEach((id) => $("#" + id).addEventListener("change", updatePlanPreview));
+
+// ---------- 예약 목록 ----------
+const selected = new Set();
+let lastSched = "";
+
+function schedRows() {
+  const fv = $("#sfVersion").value, fc = $("#sfChannel").value, fs = $("#sfStatus").value;
+  const out = [];
+  for (const it of S.items) for (const ch of ["naver", "instagram"]) for (const [v, q] of Object.entries(it[ch])) {
+    if (!["scheduled", "failed"].includes(q.status)) continue;
+    if ((fv && v !== fv) || (fc && ch !== fc) || (fs && q.status !== fs)) continue;
+    out.push({ key: `${it.seq}:${ch}:${v}`, it, ch, v, q });
+  }
+  return out.sort((a, b) => (a.q.scheduled_at || "9").localeCompare(b.q.scheduled_at || "9") || a.it.seq - b.it.seq);
+}
+
+function renderSched() {
+  const sv = $("#sfVersion");
+  if (sv.options.length === 1) sv.innerHTML += Object.entries(S.versions).map(([v, n]) => `<option value="${v}">${esc(n)}</option>`).join("");
+  // 발행 목록(채널×버전)별 요약과 한 번에 해제
+  $("#trackGrid").innerHTML = Object.keys(S.versions).flatMap((v) => ["naver", "instagram"].map((ch) => {
+    const n = cnt(ch, v, "scheduled") + cnt(ch, v, "failed");
+    const nx = S.next[`${ch}:${v}`];
+    return `<div class="track ${n ? "" : "empty-track"}"><div><b>${esc(vname(v))}</b> · ${CH[ch]}</div>
+      <div class="muted">예약 ${cnt(ch, v, "scheduled")} · 실패 ${cnt(ch, v, "failed")}${nx ? ` · 다음 ${nx.scheduled_at.slice(5, 16)}` : ""}</div>
+      <button class="small danger" data-cleartrack="${ch}:${v}" ${n ? "" : "disabled"}>이 목록 예약 모두 해제</button></div>`;
+  })).join("");
+  const rows = schedRows();
+  const keys = new Set(rows.map((r) => r.key));
+  [...selected].forEach((k) => keys.has(k) || selected.delete(k));
+  $("#schedCount").textContent = `${rows.length}건`;
+  $("#schedEmpty").classList.toggle("hidden", rows.length > 0);
+  $("#cancelSelBtn").disabled = !selected.size;
+  $("#cancelSelBtn").textContent = selected.size ? `선택한 예약 ${selected.size}건 해제` : "선택한 예약 해제";
+  $("#schedAll").checked = rows.length > 0 && rows.every((r) => selected.has(r.key));
+  const sig = JSON.stringify([rows.map((r) => [r.key, r.q.status, r.q.scheduled_at, r.q.error]), [...selected]]);
+  if (sig === lastSched) return;
+  lastSched = sig;
+  $("#schedTable tbody").innerHTML = rows.map((r) => `<tr>
+    <td class="sel"><input type="checkbox" data-sel="${r.key}" ${selected.has(r.key) ? "checked" : ""}></td>
+    <td data-label="발행 시각">${esc((r.q.scheduled_at || "").slice(0, 16)) || "—"}</td>
+    <td data-label="버전">${esc(vname(r.v))}</td><td data-label="채널">${CH[r.ch]}</td>
+    <td data-label="원고"><b>${String(r.it.seq).padStart(2, "0")} ${esc(r.it.dong)}</b> <small class="muted">${esc(r.it.district)}</small></td>
+    <td data-label="상태"><span class="pill ${r.q.status}">${STATUS[r.q.status]}</span>${r.q.error ? `<div class="err">${esc(r.q.error)}</div>` : ""}</td>
+    <td class="act"><button class="small primary" data-now="${r.key}">지금 올리기</button> <button class="small ghost" data-cancel="${r.key}">해제</button></td></tr>`).join("");
+}
+["sfVersion", "sfChannel", "sfStatus"].forEach((id) => $("#" + id).addEventListener("change", () => { selected.clear(); lastSched = ""; renderSched(); }));
+$("#schedTable").addEventListener("change", (e) => {
+  const k = e.target.dataset.sel;
+  if (!k) return;
+  e.target.checked ? selected.add(k) : selected.delete(k);
+  renderSched();
+});
+$("#schedTable").addEventListener("click", (e) => {
+  if (onRowAction(e)) return;
+  if (e.target.dataset.cancel) cancelOne(e.target.dataset.cancel);
+});
+$("#schedAll").addEventListener("change", (e) => {
+  schedRows().forEach((r) => (e.target.checked ? selected.add(r.key) : selected.delete(r.key)));
+  renderSched();
+});
+$("#trackGrid").addEventListener("click", (e) => {
+  const t = e.target.dataset.cleartrack;
+  if (!t) return;
+  const [ch, v] = t.split(":");
+  if (confirm(`${CH[ch]} ${vname(v)}의 남은 예약을 모두 해제할까요? 발행 완료 기록은 그대로입니다.`))
+    act("/api/schedule/clear", { channel: ch, version: v });
+});
+
+// ---------- 휴대폰 연결 ----------
+let lastQr = "";
+function renderMobile() {
+  const m = S.config.mobile;
+  $("#remoteNote").classList.toggle("hidden", !S.remote);
+  if (S.remote && location.hostname.endsWith("trycloudflare.com") && m.go_url) {
+    $("#remoteNote").innerHTML = `지금 주소는 PC를 다시 켜면 바뀝니다. 홈 화면에는 <a href="${esc(m.go_url)}"><b>${esc(m.go_url.replace("https://", ""))}</b></a>을(를) 열어서 추가하세요.`;
+  }
+  $("#mobilePanel").classList.toggle("hidden", !!S.remote);   // 휴대폰에서는 이 설정을 바꾸지 않음
+  if (S.remote) return;
+  if (!$("#mobilePanel").contains(document.activeElement)) {
+    $("#mOn").checked = m.enabled;
+    $("#mNet").checked = m.internet;
+  }
+  const t = m.tunnel || {};
+  $("#mStat").innerHTML = m.running ? "켜짐" : (m.has_pin ? "꺼짐" : "PIN을 정한 뒤 켜세요");
+  const links = [];
+  if (m.running) links.push(`<div><span>같은 와이파이</span><b>${esc(m.url)}</b></div>`);
+  if (m.internet) {
+    if (m.go_url) links.push(`<div><span>밖에서 (고정 주소)</span><b>${esc(m.go_url)}</b></div>`);
+    if (t.url) links.push(`<div><span>밖에서 (오늘 주소)</span><b>${esc(t.url)}</b></div>`);
+    if (m.tunnel_starting) links.push(`<div class="muted">밖에서 접속 주소를 만드는 중… (처음엔 1~2분)</div>`);
+    else if (!t.url && t.error) links.push(`<div class="bad">${esc(t.error)}</div>`);
+    if (t.url && !m.go_url) links.push(`<div class="muted">Vercel 토큰을 저장해 두면 PC를 껐다 켜도 바뀌지 않는 고정 주소가 생깁니다.</div>`);
+  }
+  $("#mLinks").innerHTML = links.join("");
+  const best = m.go_url || t.url || (m.running ? m.url : "");
+  if (best === lastQr) return;
+  lastQr = best;
+  $("#mQr").innerHTML = best
+    ? `<img src="/api/mobile/qr?token=${encodeURIComponent(TOKEN)}&u=${encodeURIComponent(best)}" alt="휴대폰 접속 QR 코드">
+       <p>휴대폰 카메라로 찍거나<br>인터넷 앱에 <b>${esc(best)}</b> 입력</p>`
+    : `<p class="muted">휴대폰 연결을 켜면<br>여기에 QR 코드가 나옵니다.</p>`;
+}
+
+// ---------- 준비 단계 ----------
+function renderSteps() {
+  const nPosts = S.items.length;
+  $("#st-import").classList.toggle("ok", nPosts > 0);
+  if (nPosts) $("#postStat").innerHTML = `<b>${nPosts}개 동네</b> × 3가지 버전(기존형·개발 분석형·이름 이야기형) 원고가 들어 있습니다. 새 원고는 ZIP·폴더·JSON·CSV 경로로 추가할 수 있습니다. 직접 고친 원고는 덮어쓰지 않습니다.`;
+  $("#st-images").classList.toggle("ok", S.images.folder_ok && S.images.naver > 0);
+  $("#appVer").textContent = "v" + S.version;
+  $("#imgDirs").innerHTML = S.images.folder_ok
+    ? `블로그 사진: <code>${esc(S.image_dirs?.naver || "없음")}</code><br>인스타 사진: <code>${esc(S.image_dirs?.instagram || "없음 — 02_인스타_정사각형_1x1 폴더가 필요합니다")}</code>` : "";
+  $("#imgStat").textContent = S.images.folder_ok ? `블로그 ${S.images.naver}/${S.images.total}장 · 인스타 ${S.images.instagram}/${S.images.total}장` : "아직 연결 안 됨";
+  $("#st-schedule").classList.toggle("ok", cntAll("naver", "scheduled") + cntAll("instagram", "scheduled") > 0);
+  document.body.classList.toggle("remote", !!S.remote);
+  for (const id of ["st-import", "st-images"]) {
+    const el = $("#" + id);
+    if (el.classList.contains("ok") && !el.dataset.touched) el.classList.add("collapsed");
+  }
+  $("#blogIdLabel").textContent = S.config.naver.blog_id;
+  const h = S.config.hosting;
+  $("#hostStat").textContent = h.uploaded_at ? `올린 사진 ${h.count}장 · ${h.uploaded_at.slice(0, 16)}` : "";
+  // 업로드 작업이 끝나면 자동 입력된 주소를 화면에 다시 채운다
+  if (S.jobs.last?.name?.startsWith("인스타 사진") && S.jobs.last.ok && renderSteps.lastHost !== h.uploaded_at) {
+    renderSteps.lastHost = h.uploaded_at;
+    settingsFilled = false;
+  }
+  const tv = $("#testVersion");
+  if (!tv.options.length) tv.innerHTML = Object.entries(S.versions).map(([v, n]) => `<option value="${v}">${esc(n)}</option>`).join("");
+}
+
+// 완료된 준비 단계는 제목만 보이게 접어 두고, 제목을 누르면 펼친다
+$("#tab-start").addEventListener("click", (e) => {
+  const h = e.target.closest(".step.ok > h3");
+  if (!h) return;
+  const st = h.parentElement;
+  st.dataset.touched = "1";
+  st.classList.toggle("collapsed");
+});
+
+let upFilled = false;
+function renderUpdate() {
+  const u = S.update || {};
+  const newer = u.latest && u.latest !== S.version;
+  $("#upInfo").innerHTML = `<div><span>지금 버전</span><b>v${esc(S.version)}</b></div>` +
+    `<div><span>최신 버전</span><b>${u.latest ? "v" + esc(u.latest) : "확인 전"}</b>${newer ? ' <span class="pill running">새 버전 있음</span>' : (u.latest ? ' <span class="pill done">최신</span>' : "")}</div>` +
+    `<div><span>마지막 확인</span>${esc((u.checked_at || "-").slice(5, 16))}${u.updating ? " · 설치 중…" : ""}</div>` +
+    (u.notes && newer ? `<div><span>바뀐 점</span>${esc(u.notes)}</div>` : "") +
+    (u.error ? `<div class="bad">${esc(u.error)}</div>` : "");
+  if (!upFilled) { $("#upAuto").checked = u.auto !== false; upFilled = true; }
+}
+
+let notifyFilled = false, lastNQr = "";
+function renderNotify() {
+  if (S.remote) return;
+  $("#nTopic").textContent = S.notify_topic;
+  if (!notifyFilled) { $("#nOn").checked = !!S.config.notify?.enabled; notifyFilled = true; }
+  if (lastNQr !== S.notify_topic) {
+    lastNQr = S.notify_topic;
+    $("#nQr").innerHTML = `<img src="/api/notify/qr?token=${encodeURIComponent(TOKEN)}" alt="알림 구독 QR"><p>ntfy 앱 설치 후<br>카메라로 찍으면 구독 화면이 열려요</p>`;
+  }
+}
+
+function renderInstaConn() {
+  const i = S.config.instagram, h = S.config.hosting;
+  const items = [
+    [i.has_token && i.user_id, i.has_token && i.user_id ? `계정 연결됨 · @${esc(i.username)}` : "계정 연결 전 — 토큰을 넣고 [저장] → [연결 확인]"],
+    [!!i.image_url_template, i.image_url_template ? `사진 주소 준비됨 (${h.count || 0}장)` : "사진 주소 없음 — 아래 '인스타 사진 올리기'"],
+  ];
+  const html = items.map(([ok, t]) => `<div class="${ok ? "ok" : "no"}">${ok ? "✓" : "!"} ${t}</div>`).join("");
+  if ($("#instaConn").innerHTML !== html) $("#instaConn").innerHTML = html;
+}
+
+// ---------- 설정 ----------
+function getPath(obj, path) { return path.split(".").reduce((o, k) => (o ? o[k] : undefined), obj); }
+function fillSettings() {
+  $$("[data-cfg]").forEach((el) => {
+    const v = getPath(S.config, el.dataset.cfg);
+    if (el.type === "checkbox") el.checked = !!v; else el.value = v ?? "";
+  });
+  $("#chInsta").checked = !!S.config.instagram.has_token && !!S.config.instagram.user_id;
+  settingsFilled = true;
+}
+function collectSettings(scope) {
+  const out = {};
+  $$("[data-cfg]", scope).forEach((el) => {
+    const [a, b] = el.dataset.cfg.split(".");
+    out[a] = out[a] || {};
+    out[a][b] = el.type === "checkbox" ? el.checked : el.value.trim();
+  });
+  return out;
+}
+
+// ---------- 원고 편집 ----------
+function renderEditList() {
+  $("#editList").innerHTML = S.items.map((it) =>
+    `<button data-seq="${it.seq}" class="${it.seq === ed.seq ? "on" : ""}">${String(it.seq).padStart(2, "0")} ${esc(it.dong)}<small>${esc(it.district)}</small></button>`).join("");
+}
+$("#editList").addEventListener("click", (e) => { const b = e.target.closest("[data-seq]"); if (b) openPost(+b.dataset.seq, true); });
+$("#edChannel").addEventListener("click", (e) => { if (e.target.dataset.ch) { ed.channel = e.target.dataset.ch; openPost(ed.seq, true); } });
+$("#edVersions").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-v]");
+  if (b && !b.classList.contains("missing")) { ed.version = b.dataset.v; openPost(ed.seq, true); }
+});
+
+async function openPost(seq) {
+  if (seq == null) return;
+  ed.seq = seq;
+  renderEditList();
+  $$("#edChannel button").forEach((b) => b.classList.toggle("on", b.dataset.ch === ed.channel));
+  let p;
+  try {
+    p = await api(`/api/post?seq=${seq}&channel=${ed.channel}&version=${ed.version}`);
+  } catch (e) { toast(e.message, true); return; }
+  ed.version = p.version;
+  $("#edVersions").innerHTML = Object.entries(S.versions).map(([v, name]) => {
+    const q = p.queue[v];
+    const tag = q ? `<span class="sel">${STATUS[q.status]}</span>` : "";
+    return `<button data-v="${v}" class="${v === ed.version ? "on" : ""} ${p.versions.includes(v) ? "" : "missing"}">${esc(name)}${tag}</button>`;
+  }).join("");
+  const q = p.queue[ed.version] || {};
+  $("#edTitleHead").textContent = `${String(seq).padStart(2, "0")}. ${p.district} ${p.dong}`;
+  $("#edMeta").innerHTML = `${CH[ed.channel]} · ${esc(vname(p.version))} · ${STATUS[q.status] || "대기"}` +
+    (q.url ? ` · <a href="${esc(q.url)}" target="_blank" rel="noopener">게시물 보기</a>` : "") +
+    (q.status === "done" ? ` · <button class="link" data-repost="${seq}:${ed.channel}:${ed.version}">다시 올리기</button>` +
+      ` · <button class="link danger" data-reset="${seq}:${ed.channel}:${ed.version}">발행 기록 지우기</button>` : "") +
+    (p.edited ? " · 직접 수정함" : "") + (p.project ? " · " + esc(p.project) : "");
+  $("#edTitle").value = p.title;
+  $("#edBody").value = p.body;
+  $("#edTags").value = p.tags;
+  $("#edTitle").closest("label").classList.toggle("hidden", ed.channel === "instagram");
+  countBody();
+  $("#edImages").innerHTML = p.images.length
+    ? p.images.map((f) => `<img src="/api/image?token=${encodeURIComponent(TOKEN)}&path=${encodeURIComponent(f)}" alt="" title="${esc(f)}">`).join("")
+    : `<span class="none">사진을 찾지 못했습니다. [예약 · 준비 → 사진 폴더 연결]을 확인하세요.</span>`;
+}
+function countBody() {
+  const n = $("#edBody").value.length;
+  const limit = ed.channel === "instagram" ? " / 2,200자 (해시태그 포함)" : "자";
+  $("#edCount").textContent = `${n.toLocaleString()}${limit}`;
+}
+$("#edBody").addEventListener("input", countBody);
+$("#edMeta").addEventListener("click", (e) => {
+  if (e.target.dataset.repost) { repostOne(e.target.dataset.repost); setTimeout(() => openPost(ed.seq), 1500); }
+  if (e.target.dataset.reset) { resetOne(e.target.dataset.reset); setTimeout(() => openPost(ed.seq), 800); }
+});
+
+// ---------- 기록 ----------
+async function loadLogs() {
+  try {
+    const logs = await api("/api/logs");
+    $("#logList").innerHTML = logs.map((l) =>
+      `<div class="${l.level}">${esc(l.ts)} ${l.channel ? "[" + CH[l.channel] + "] " : ""}${l.seq ? l.seq + "번 " : ""}${esc(l.message)}</div>`).join("") || "<p class='muted'>기록이 없습니다.</p>";
+  } catch (e) { toast(e.message, true); }
+}
+
+// ---------- 버튼 ----------
+const actions = {
+  import: () => act("/api/import", { path: $("#importPath").value, version: $("#importVersion").value }),
+  saveImages: () => act("/api/settings", { images: { root: $("#imgRoot").value } }),
+  naverLogin: () => act("/api/naver/login", {}),
+  naverTest: () => act("/api/naver/test", { seq: +$("#testSeq").value, version: $("#testVersion").value }),
+  schedule: () => {
+    const channels = [];
+    if ($("#chNaver").checked) channels.push("naver");
+    if ($("#chInsta").checked) channels.push("instagram");
+    act("/api/schedule", { plans: readPlans(), channels });
+  },
+  clearSchedule: () => confirm("모든 버전의 남은 예약을 모두 해제할까요? 발행 완료 기록은 그대로입니다.") && act("/api/schedule/clear", {}),
+  saveSettings: (btn) => act("/api/settings", collectSettings(btn.closest(".panel")), () => { settingsFilled = false; }),
+  hostSave: () => act("/api/settings", { hosting: { vercel_token: $("input[data-cfg='hosting.vercel_token']").value.trim() } }, () => { settingsFilled = false; }),
+  hostPublish: () => act("/api/hosting/publish", {}, () => { settingsFilled = false; }),
+  instaCheck: () => act("/api/instagram/check", {}, () => { settingsFilled = false; }),
+  savePost: () => act("/api/post", { seq: ed.seq, channel: ed.channel, version: ed.version,
+    title: $("#edTitle").value, body: $("#edBody").value, tags: $("#edTags").value }, () => openPost(ed.seq)),
+  refreshLogs: loadLogs,
+  updateNow: () => act("/api/update", {}),
+  updateAuto: () => act("/api/update", { auto: $("#upAuto").checked }),
+  notifySave: () => act("/api/notify", { enabled: $("#nOn").checked }),
+  notifyTest: () => act("/api/notify", { test: true }),
+  mobileSave: () => {
+    if ($("#mNet").checked && !$("#mOn").checked) $("#mOn").checked = true;   // 밖에서 접속은 휴대폰 연결이 켜져 있어야 함
+    act("/api/mobile", { enabled: $("#mOn").checked, internet: $("#mNet").checked, pin: $("#mPin").value.trim() },
+      () => { $("#mPin").value = ""; });
+  },
+  cancelSelected: () => {
+    if (!selected.size) return;
+    if (confirm(`선택한 예약 ${selected.size}건을 해제할까요?`))
+      act("/api/schedule/cancel", { items: [...selected].map(keyToItem) }, () => selected.clear());
+  },
+  cancelShown: () => {
+    const rows = schedRows();
+    if (!rows.length) return toast("해제할 예약이 없습니다.", true);
+    if (confirm(`지금 보이는 예약 ${rows.length}건을 모두 해제할까요?`))
+      act("/api/schedule/cancel", { items: rows.map((r) => keyToItem(r.key)) }, () => selected.clear());
+  },
+};
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-act]");
+  if (b && actions[b.dataset.act]) actions[b.dataset.act](b);
+});
+$("#runBtn").addEventListener("click", () => {
+  const on = !S.config.running;
+  if (on && !S.can_start[0]) { toast(S.can_start[1], true); showTab("start"); return; }
+  act("/api/run", { running: on });
+});
+
+refresh().then(() => {
+  let tab = "dash";
+  try { tab = localStorage.getItem("tab") || "dash"; } catch (e) {}
+  showTab(tab);
+});
+setInterval(refresh, 3000);

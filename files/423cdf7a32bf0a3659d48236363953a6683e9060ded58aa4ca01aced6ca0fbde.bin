@@ -1,0 +1,5 @@
+@echo off
+chcp 65001 >nul
+del "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\LAND3LAB_Publisher.cmd" 2>nul
+echo Auto start is OFF.
+pause

@@ -1,0 +1,174 @@
+"""인스타그램 공식 API (Instagram API with Instagram Login) 게시.
+
+필요한 것: 프로페셔널 계정, Meta 개발자 앱, 숫자 계정 ID, 액세스 토큰,
+그리고 인터넷에서 열리는 JPEG 주소 (Instagram 서버가 사진을 직접 가져가기 때문).
+"""
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+
+from . import config, db, images
+
+GRAPH = "https://graph.instagram.com"
+CAPTION_LIMIT = 2200
+HASHTAG_LIMIT = 30
+
+
+class InstaError(Exception):
+    pass
+
+
+def _call(method, path, params, timeout=60):
+    url = f"{GRAPH}/{path}"
+    data = urllib.parse.urlencode(params).encode()
+    if method == "GET":
+        req = urllib.request.Request(f"{url}?{data.decode()}")
+    else:
+        req = urllib.request.Request(url, data=data, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            err = json.loads(e.read().decode("utf-8")).get("error", {})
+            msg = err.get("error_user_msg") or err.get("message") or str(e)
+        except Exception:
+            msg = str(e)
+        raise InstaError(f"Instagram 오류: {msg}") from e
+    except urllib.error.URLError as e:
+        raise InstaError(f"인터넷 연결 오류: {e.reason}") from e
+
+
+def _cfg():
+    c = config.load()["instagram"]
+    if not c["user_id"] or not c["access_token"]:
+        raise InstaError("인스타 계정 ID와 액세스 토큰을 [연결 설정]에 입력해 주세요.")
+    if not c["user_id"].isdigit():
+        raise InstaError("Instagram 계정 ID는 숫자입니다 (land3lab 같은 아이디가 아닙니다).")
+    return c
+
+
+def check():
+    """토큰으로 계정을 확인하고, 숫자 계정 ID를 자동으로 채운다 (비워 두거나 잘못 넣어도 됨)."""
+    c = config.load()["instagram"]
+    if not c["access_token"]:
+        raise InstaError("액세스 토큰을 [연결 설정]에 넣고 저장해 주세요.")
+    me = _call("GET", f"{c['api_version']}/me", {"fields": "user_id,username,account_type",
+                                                    "access_token": c["access_token"]})
+    uid = str(me.get("user_id") or me.get("id") or "")
+    if uid and uid != c["user_id"]:
+        config.update({"instagram": {"user_id": uid, "username": me.get("username") or c["username"]}})
+        me["filled_id"] = uid
+    return me
+
+
+def refresh_token_if_needed(force=False):
+    """장기 토큰은 60일 뒤 만료된다. 30일이 지나면 자동으로 연장한다."""
+    c = config.load()["instagram"]
+    if not c["access_token"]:
+        return False
+    last = c.get("token_refreshed_at")
+    if not force and last:
+        try:
+            if datetime.now() - datetime.fromisoformat(last) < timedelta(days=30):
+                return False
+        except ValueError:
+            pass
+    r = _call("GET", "refresh_access_token", {"grant_type": "ig_refresh_token", "access_token": c["access_token"]})
+    if r.get("access_token"):
+        config.update({"instagram": {"access_token": r["access_token"],
+                                     "token_refreshed_at": datetime.now().isoformat(timespec="seconds")}})
+        db.log("info", "인스타 토큰을 연장했습니다.", channel="instagram")
+        return True
+    return False
+
+
+def build_caption(post, default_hashtags=""):
+    body = post["body"].strip()
+    tags = []
+    for src in (post.get("tags", ""), default_hashtags):
+        for t in (src or "").replace(",", " ").split():
+            t = t if t.startswith("#") else f"#{t}"
+            if t not in tags and t not in body:
+                tags.append(t)
+    existing = body.count("#")
+    tags = tags[:max(0, HASHTAG_LIMIT - existing)]
+    caption = body + ("\n\n" + " ".join(tags) if tags else "")
+    if len(caption) > CAPTION_LIMIT:
+        raise InstaError(f"인스타 본문이 {len(caption)}자로 2,200자 제한을 넘습니다. 원고를 줄여 주세요.")
+    return caption
+
+
+def image_urls(post, c):
+    """공개 이미지 주소 목록. 주소 형식의 {seq}, {name}, {n} 을 채운다.
+    예) https://내주소/insta/{seq:02d}.jpg, .../{name}.jpg (01_종로구_창신동), .../{seq:02d}_{n}.jpg (여러 장)"""
+    tpl = c.get("image_url_template", "").strip()
+    if not tpl:
+        raise InstaError("공개 JPEG 주소 형식을 [연결 설정]에 입력해 주세요. Instagram은 PC 파일을 직접 받지 않습니다.")
+    seq = post["seq"]
+    local = images.find(config.load()["images"]["root"], "instagram", seq, post.get("insta_image", ""))
+    name = local[0].stem if local else (post.get("insta_image") or "").rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    try:
+        if "{n" not in tpl:
+            return [tpl.format(seq=seq, name=name)]
+        return [tpl.format(seq=seq, name=name, n=i + 1) for i in range(max(1, min(len(local), 10)))]
+    except (KeyError, IndexError, ValueError) as e:
+        raise InstaError(f"공개 JPEG 주소 형식이 올바르지 않습니다: {e}") from e
+
+
+def _wait_ready(container_id, c, timeout=180):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r = _call("GET", f"{c['api_version']}/{container_id}", {"fields": "status_code,status",
+                                                                  "access_token": c["access_token"]})
+        code = r.get("status_code")
+        if code == "FINISHED":
+            return
+        if code in ("ERROR", "EXPIRED"):
+            raise InstaError(f"Instagram이 사진을 처리하지 못했습니다: {r.get('status', code)}. "
+                             "사진 주소가 브라우저에서 바로 열리는 JPEG인지 확인해 주세요.")
+        time.sleep(4)
+    raise InstaError("Instagram 사진 처리 시간이 초과됐습니다.")
+
+
+def publish(seq, version="v1", log=None):
+    log = log or (lambda m: db.log("info", m, seq, "instagram"))
+    c = _cfg()
+    try:
+        refresh_token_if_needed()
+        c = _cfg()
+    except InstaError as e:
+        log(f"토큰 연장 실패(계속 진행): {e}")
+    post = db.get_post(seq, "instagram", version)
+    if not post:
+        raise InstaError(f"{seq}번 {db.VERSIONS.get(version, version)} 인스타 원고가 없습니다.")
+    caption = build_caption(post, c.get("default_hashtags", ""))
+    urls = image_urls(post, c)
+    v, uid, tok = c["api_version"], c["user_id"], c["access_token"]
+
+    if len(urls) == 1:
+        r = _call("POST", f"{v}/{uid}/media", {"image_url": urls[0], "caption": caption, "access_token": tok})
+        container = r["id"]
+    else:
+        children = []
+        for u in urls:
+            r = _call("POST", f"{v}/{uid}/media", {"image_url": u, "is_carousel_item": "true", "access_token": tok})
+            _wait_ready(r["id"], c)
+            children.append(r["id"])
+        r = _call("POST", f"{v}/{uid}/media", {"media_type": "CAROUSEL", "children": ",".join(children),
+                                                "caption": caption, "access_token": tok})
+        container = r["id"]
+    log(f"사진 {len(urls)}장 전송, 처리 대기")
+    _wait_ready(container, c)
+    r = _call("POST", f"{v}/{uid}/media_publish", {"creation_id": container, "access_token": tok})
+    media_id = r["id"]
+    try:
+        link = _call("GET", f"{v}/{media_id}", {"fields": "permalink", "access_token": tok}).get("permalink")
+    except InstaError:
+        link = None
+    url = link or f"https://www.instagram.com/{c['username']}/"
+    log(f"게시 완료: {url}")
+    return url

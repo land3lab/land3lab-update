@@ -1,0 +1,234 @@
+"""원고 가져오기. 폴더 또는 ZIP 안의 CSV / JSON / 텍스트(.md, .txt) 파일을 읽는다.
+
+CSV·JSON 열 이름 (한글/영문 모두 가능):
+  번호(seq), 구(district), 동(dong), 채널(channel: 블로그/인스타), 버전(version: 기존/A/B),
+  제목(title), 본문(body), 태그(tags)
+
+텍스트 파일은 파일·폴더 이름으로 번호·채널·버전을 알아낸다.
+  예) 01_종로구_창신동/블로그_A형.md, 01_창신동_인스타_이름이야기.txt
+  첫 줄 = 제목, 나머지 = 본문, '태그:' 또는 '#'으로만 된 마지막 줄 = 태그
+"""
+import csv
+import io
+import json
+import re
+import zipfile
+from pathlib import Path
+
+from . import db
+
+FIELD_ALIASES = {
+    "seq": ["seq", "번호", "순번", "no", "id", "원고번호"],
+    "district": ["district", "구", "자치구", "gu"],
+    "dong": ["dong", "동", "동네", "neighborhood"],
+    "channel": ["channel", "채널", "플랫폼", "platform"],
+    "version": ["version", "버전", "유형", "style", "형"],
+    "title": ["title", "제목"],
+    "body": ["body", "본문", "내용", "content", "text"],
+    "tags": ["tags", "태그", "해시태그", "hashtags"],
+}
+GU = re.compile(r"([가-힣]{1,4}구)")
+DONG = re.compile(r"([가-힣0-9·]{1,10}(?:동|가|로)\d*)(?![가-힣])")
+
+
+def channel_of(text):
+    t = (text or "").lower()
+    if any(k in t for k in ("인스타", "insta", "ig")):
+        return "instagram"
+    if any(k in t for k in ("블로그", "blog", "naver", "네이버")):
+        return "naver"
+    return None
+
+
+def version_of(text, default="v1"):
+    t = (text or "").lower()
+    if t in db.VERSIONS:
+        return t
+    if re.search(r"(^|[^a-z])b($|[^a-z])|b형|이름|③|v3|name", t):
+        return "v3"
+    if re.search(r"(^|[^a-z])a($|[^a-z])|a형|개발|분석|②|v2|dev", t):
+        return "v2"
+    if any(k in t for k in ("기존", "①", "v1", "original")):
+        return "v1"
+    return default
+
+
+def _norm(record):
+    out = {}
+    lower = {str(k).strip().lower(): v for k, v in record.items()}
+    for field, names in FIELD_ALIASES.items():
+        for n in names:
+            if n.lower() in lower and lower[n.lower()] not in (None, ""):
+                out[field] = str(lower[n.lower()]).strip()
+                break
+    return out
+
+
+def _split_text(text):
+    lines = text.replace("\r\n", "\n").strip().split("\n")
+    title = re.sub(r"^#+\s*|^제목\s*[:：]\s*", "", lines[0]).strip() if lines else ""
+    rest = lines[1:]
+    tags = ""
+    while rest and not rest[-1].strip():
+        rest.pop()
+    if rest:
+        last = rest[-1].strip()
+        if re.match(r"^(태그|tags?)\s*[:：]", last, re.I):
+            tags = re.sub(r"^(태그|tags?)\s*[:：]\s*", "", last, flags=re.I)
+            rest.pop()
+        elif re.fullmatch(r"(#\S+\s*)+", last):
+            tags = last
+            rest.pop()
+    return title, "\n".join(rest).strip(), tags
+
+
+def _from_name(name):
+    """경로 이름에서 번호/구/동/채널/버전을 뽑는다."""
+    info = {}
+    m = re.search(r"(\d{1,3})", name)
+    if m:
+        info["seq"] = int(m.group(1))
+    g = GU.search(name)
+    if g:
+        info["district"] = g.group(1)
+        after = name[g.end():]
+        d = DONG.search(after)
+        if d:
+            info["dong"] = d.group(1)
+    ch = channel_of(name)
+    if ch:
+        info["channel"] = ch
+    info["version"] = version_of(Path(name).stem + " " + str(Path(name).parent), default="v1")
+    return info
+
+
+def _iter_files(source):
+    """(이름, 바이트) 목록. ZIP 안의 한글 파일 이름도 올바르게 읽는다."""
+    src = Path(str(source).strip().strip('"'))
+    if src.is_dir():
+        for p in sorted(src.rglob("*")):
+            if p.is_file():
+                yield str(p.relative_to(src)), p.read_bytes()
+    elif zipfile.is_zipfile(src):
+        with zipfile.ZipFile(src) as z:
+            for info in z.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename
+                if not info.flag_bits & 0x800:
+                    try:
+                        name = name.encode("cp437").decode("cp949")
+                    except (UnicodeEncodeError, UnicodeDecodeError):
+                        pass
+                if name.lower().endswith(".zip"):
+                    continue
+                yield name, z.read(info)
+    elif src.is_file():
+        yield src.name, src.read_bytes()
+    else:
+        raise FileNotFoundError(f"'{source}' 폴더나 파일을 찾지 못했습니다.")
+
+
+def _decode(raw):
+    for enc in ("utf-8-sig", "cp949"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _strip_title(title, body):
+    """본문 첫 줄이 제목과 같으면 지운다 (네이버에는 제목 칸이 따로 있다)."""
+    lines = body.replace("\r\n", "\n").split("\n")
+    if lines and title and lines[0].strip() == title.strip():
+        lines = lines[1:]
+    return "\n".join(lines).strip()
+
+
+def _land3(name, data):
+    """이전 LAND3LAB 프로그램의 content/posts*.json 형식."""
+    posts = data.get("posts") if isinstance(data, dict) else None
+    if not posts or not isinstance(posts, list) or not isinstance(posts[0], dict) or "blog_text" not in posts[0]:
+        return None
+    stem = Path(name).stem.lower()
+    out = []
+    for p in posts:
+        variant = str(p.get("content_variant") or stem)
+        version = {"a": "v2", "b": "v3"}.get(variant.lower()) or ("v2" if stem.endswith("_a") else
+                                                                     "v3" if stem.endswith("_b") else "v1")
+        dong, gu, project = p.get("neighborhood", ""), p.get("district", ""), p.get("project", "")
+        base = {"seq": str(p.get("sequence", "")), "district": gu, "dong": dong, "project": project,
+                "blog_image": p.get("blog_image", ""), "insta_image": p.get("instagram_image", ""),
+                "version": version}
+        blog_tags = ",".join(t for t in (dong, f"{dong}재개발", gu, f"{gu}재개발", project.replace(" ", "")) if t)
+        out.append({**base, "channel": "블로그", "title": p.get("blog_title", ""),
+                    "body": _strip_title(p.get("blog_title", ""), p.get("blog_text", "")), "tags": blog_tags})
+        if p.get("instagram_caption"):
+            out.append({**base, "channel": "인스타", "title": p.get("blog_title", ""),
+                        "body": p["instagram_caption"], "tags": f"#{dong} #{dong}재개발 #{gu}"})
+    return out
+
+
+def parse(source, default_version=None):
+    records = []
+    for name, raw in _iter_files(source):
+        ext = Path(name).suffix.lower()
+        if ext == ".csv":
+            for row in csv.DictReader(io.StringIO(_decode(raw))):
+                records.append(_norm(row))
+        elif ext == ".json":
+            data = json.loads(_decode(raw))
+            land3 = _land3(name, data)
+            if land3 is not None:
+                records.extend(land3)
+                continue
+            if isinstance(data, dict):
+                data = data.get("posts") or data.get("items") or list(data.values())
+            for row in data if isinstance(data, list) else []:
+                if isinstance(row, dict):
+                    records.append(_norm(row))
+        elif ext in (".md", ".txt"):
+            if Path(name).name.lower().startswith(("readme", "안내", "사용법")):
+                continue
+            info = _from_name(name)
+            title, body, tags = _split_text(_decode(raw))
+            records.append({**{k: str(v) for k, v in info.items()}, "title": title, "body": body, "tags": tags})
+    out = []
+    for r in records:
+        try:
+            seq = int(re.search(r"\d+", str(r.get("seq", ""))).group())
+        except AttributeError:
+            continue
+        ch = channel_of(r.get("channel", ""))
+        if not ch or not r.get("body"):
+            continue
+        out.append({
+            "seq": seq, "channel": ch,
+            "version": default_version or version_of(r.get("version", ""), "v1"),
+            "district": r.get("district", ""), "dong": r.get("dong", ""), "project": r.get("project", ""),
+            "blog_image": r.get("blog_image", ""), "insta_image": r.get("insta_image", ""),
+            "title": r.get("title", ""), "body": r["body"], "tags": r.get("tags", ""),
+        })
+    return out
+
+
+def run(source, default_version=None):
+    items = parse(source, default_version)
+    if not items:
+        raise ValueError("가져올 원고를 찾지 못했습니다. 파일 형식을 확인해 주세요.")
+    added = skipped = 0
+    for it in items:
+        db.upsert_neighborhood(it["seq"], it["district"], it["dong"], it["project"],
+                               it["blog_image"], it["insta_image"])
+        if db.upsert_post(it["seq"], it["channel"], it["version"], it["title"], it["body"], it["tags"]):
+            added += 1
+        else:
+            skipped += 1
+    by = {}
+    for it in items:
+        key = f"{'블로그' if it['channel'] == 'naver' else '인스타'} {db.VERSIONS[it['version']]}"
+        by[key] = by.get(key, 0) + 1
+    msg = f"원고 {added}편 가져옴" + (f", 직접 고친 원고 {skipped}편은 유지" if skipped else "")
+    db.log("info", msg + " — " + ", ".join(f"{k} {v}편" for k, v in sorted(by.items())))
+    return {"added": added, "kept_edited": skipped, "by_type": by}

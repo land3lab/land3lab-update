@@ -1,0 +1,401 @@
+"""대시보드용 로컬 웹 서버 (이 PC에서만 접속: 127.0.0.1)."""
+import json
+import threading
+import mimetypes
+import secrets
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from . import config, db, images, importer, mobile, notify, scheduler
+
+WEB = Path(__file__).parent / "web"
+VERSION = "4.1"
+# 같은 PC의 다른 웹페이지가 프로그램을 몰래 조작하지 못하도록, 대시보드에만 심어 주는 토큰
+TOKEN = secrets.token_urlsafe(24)
+EXPECTED_ERRORS = (RuntimeError, ValueError, FileNotFoundError, PermissionError, KeyError)
+QUIET = ("NaverError", "NeedLogin", "InstaError", "HostingError")
+
+
+# 브라우저가 응답 도중 연결을 끊을 때 나는 오류 (Windows 10053/10054 등) — 무시해도 된다
+CLIENT_GONE = (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)
+
+
+class QuietServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        import sys
+        if isinstance(sys.exc_info()[1], CLIENT_GONE):
+            return
+        super().handle_error(request, client_address)
+
+
+class NotFound(Exception):
+    pass
+
+
+LOGIN_PAGE = """<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1f6b4f"><link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon.png"><title>LAND3LAB 자동 발행</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f4f5f2;color:#1d2320;
+font-family:"Pretendard","Malgun Gothic","Apple SD Gothic Neo",system-ui,sans-serif}
+form{background:#fff;border:1px solid #e2e5df;border-radius:14px;padding:28px 22px;width:min(340px,calc(100vw - 32px));box-sizing:border-box}
+.logo{width:44px;height:44px;border-radius:11px;background:#1f6b4f;color:#fff;display:grid;place-items:center;font-weight:800;margin-bottom:12px}
+h1{font-size:18px;margin:0 0 4px}p{color:#69736d;font-size:14px;margin:0 0 18px}
+input{width:100%;box-sizing:border-box;font-size:24px;letter-spacing:8px;text-align:center;padding:12px;border:1px solid #e2e5df;border-radius:10px}
+button{width:100%;margin-top:12px;padding:13px;font-size:16px;font-weight:700;border:0;border-radius:10px;background:#1f6b4f;color:#fff}
+.err{color:#b3261e;font-size:14px;margin-top:10px;min-height:1em}
+</style></head><body><form method="post" action="/login">
+<div class="logo">L3</div><h1>LAND3LAB 자동 발행</h1><p>PC 프로그램에서 정한 PIN을 입력하세요.</p>
+<input name="pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" autocomplete="current-password" autofocus required>
+<button>들어가기</button><div class="err">__ERR__</div></form></body></html>"""
+
+
+def _masked(cfg):
+    out = json.loads(json.dumps(cfg))
+    tok = out["instagram"].get("access_token", "")
+    out["instagram"]["access_token"] = ("●●●●" + tok[-4:]) if tok else ""
+    out["instagram"]["has_token"] = bool(tok)
+    vt = out["hosting"].get("vercel_token", "")
+    out["hosting"]["vercel_token"] = ("●●●●" + vt[-4:]) if vt else ""
+    out["mobile"] = mobile.status()
+    return out
+
+
+STARTED = None
+
+
+def identity():
+    import socket
+    global STARTED
+    if STARTED is None:
+        STARTED = db.now()
+    return {"pc": socket.gethostname(), "folder": str(config.ROOT), "started": STARTED, "now": db.now()}
+
+
+def _update_state():
+    from . import updater
+    return {**updater.status, "auto": (config.load().get("update") or {}).get("auto", True)}
+
+
+def state():
+    cfg = config.load()
+    hoods = [(r["seq"], r["blog_image"], r["insta_image"]) for r in db.rows("SELECT * FROM neighborhoods ORDER BY seq")]
+    counts = {f'{r["channel"]}:{r["version"]}:{r["status"]}': r["n"] for r in db.rows(
+        "SELECT channel, version, status, COUNT(*) n FROM queue GROUP BY channel, version, status")}
+    nxt = {f'{r["channel"]}:{r["version"]}': r for r in db.rows(
+        "SELECT channel, version, seq, MIN(scheduled_at) AS scheduled_at FROM queue WHERE status='scheduled' "
+        "GROUP BY channel, version")}
+    return {
+        "version": VERSION,
+        "identity": identity(),
+        "notify_topic": notify.topic(),
+        "update": _update_state(),
+        "config": _masked(cfg),
+        "versions": db.VERSIONS,
+        "items": db.overview(),
+        "counts": counts,
+        "next": nxt,
+        "images": images.summary(images.current_root(), hoods),
+        "image_dirs": {ch: str(images.channel_dir(images.current_root(), ch) or "") for ch in ("naver", "instagram")},
+        "jobs": scheduler.jobs.state(),
+        "can_start": scheduler.can_start(),
+    }
+
+
+def _naver_job(seq, mode):
+    from . import naver
+    label = {"test": "네이버 입력 시험", "login": "네이버 로그인"}[mode]
+    if mode == "login":
+        scheduler.jobs.start(label, lambda say: (say("로그인 창을 열었습니다. 로그인 후 창을 닫아 주세요."),
+                                                 naver.open_login(), say("로그인 창을 닫았습니다."))[-1])
+    else:
+        seq, version = seq
+        scheduler.jobs.start(f"{label} ({seq}번 {db.VERSIONS[version]})",
+                             lambda say: naver.run(seq, version, mode="test",
+                                                   log=scheduler._logger(seq, "naver", version, say)))
+
+
+def handle(method, path, q, body, remote=False):
+    if path == "/api/state":
+        st = state()
+        st["remote"] = remote
+        return st
+    if path == "/api/mobile/qr":
+        return ("svg", mobile.qr_svg(mobile.best_url()))
+    if path == "/api/notify/qr":
+        return ("svg", mobile.qr_svg(notify.subscribe_url()))
+    if path == "/api/post":
+        seq, ch = int(q["seq"]), q["channel"]
+        p = db.get_post(seq, ch, q.get("version") or None)
+        p["versions"] = db.available_versions(seq, ch)
+        p["queue"] = {r["version"]: r for r in db.rows("SELECT * FROM queue WHERE seq=? AND channel=?", (seq, ch))}
+        rel = p.get("blog_image" if ch == "naver" else "insta_image", "")
+        p["images"] = [str(f) for f in images.find(images.current_root(), ch, seq, rel)]
+        return p
+    if path == "/api/logs":
+        return db.recent_logs(300)
+    if path == "/api/image":
+        f = Path(q["path"])
+        cfg = config.load()
+        roots = [r for r in (images.clean(cfg["images"]["root"]), images.backup_dir()) if r]
+        if not any(f.resolve().is_relative_to(r.resolve()) for r in roots) or not f.is_file():
+            raise PermissionError("사진 폴더 밖의 파일입니다.")
+        return ("file", f)
+    if method != "POST":
+        raise NotFound(path)
+
+    if path == "/api/post":
+        db.edit_post(int(body["seq"]), body["channel"], body["version"], body["title"], body["body"], body.get("tags", ""))
+        return {"ok": True, "message": "원고를 저장했습니다."}
+    if path == "/api/settings":
+        patch = body
+        if "instagram" in patch and str(patch["instagram"].get("access_token", "")).startswith("●"):
+            patch["instagram"].pop("access_token")
+        if patch.get("instagram", {}).get("access_token"):
+            patch["instagram"]["access_token"] = "".join(patch["instagram"]["access_token"].split())  # 복사할 때 섞인 공백·줄바꿈 제거
+            patch["instagram"]["token_refreshed_at"] = ""
+        if "user_id" in patch.get("instagram", {}):
+            patch["instagram"]["user_id"] = "".join(ch for ch in str(patch["instagram"]["user_id"]) if ch.isdigit())
+        if "root" in patch.get("images", {}):
+            patch["images"]["root"] = patch["images"]["root"].strip().strip('"')
+        if "hosting" in patch:
+            vt = str(patch["hosting"].get("vercel_token", ""))
+            if not vt or vt.startswith("●"):
+                patch["hosting"].pop("vercel_token", None)
+            else:
+                patch["hosting"]["vercel_token"] = "".join(vt.split())
+        cfg = config.update(patch)
+        msg = "설정을 저장했습니다."
+        if "root" in patch.get("images", {}):
+            hoods = [(r["seq"], r["blog_image"], r["insta_image"]) for r in db.rows("SELECT * FROM neighborhoods")]
+            st = images.summary(cfg["images"]["root"], hoods)
+            if not st["folder_ok"]:
+                raise FileNotFoundError("사진 폴더를 찾지 못했습니다. 탐색기 주소창의 경로를 그대로 붙여넣어 주세요.")
+            msg = f"사진 연결: 블로그 {st['naver']}/{st['total']}장, 인스타 {st['instagram']}/{st['total']}장"
+            if st["naver"]:
+                threading.Thread(target=images.backup, args=(cfg["images"]["root"],), daemon=True).start()
+                msg += " · 프로그램 안에도 복사해 둡니다 (원래 폴더를 옮겨도 계속 발행)"
+        return {"ok": True, "message": msg}
+    if path == "/api/import":
+        r = importer.run(body["path"], body.get("version") or None)
+        return {"ok": True, "message": f"원고 {r['added']}편을 가져왔습니다.", **r}
+    if path == "/api/naver/login":
+        _naver_job(None, "login")
+        return {"ok": True, "message": "네이버 로그인 창을 열었습니다."}
+    if path == "/api/naver/test":
+        _naver_job((int(body["seq"]), body.get("version") or "v1"), "test")
+        return {"ok": True, "message": "입력 시험을 시작했습니다. 발행은 하지 않습니다."}
+    if path == "/api/instagram/check":
+        from . import instagram
+        me = instagram.check()
+        msg = f"연결 확인: @{me.get('username')} ({me.get('account_type', '')})"
+        if me.get("filled_id"):
+            msg += f" · 계정 ID {me['filled_id']}를 자동으로 입력했습니다."
+        return {"ok": True, "message": msg, "refill": True}
+    if path == "/api/hosting/publish":
+        from . import hosting
+        scheduler.jobs.start("인스타 사진 올리기 (Vercel)", lambda say: hosting.publish(say))
+        return {"ok": True, "message": "사진을 변환해서 올리는 중입니다. 위쪽 안내를 확인하세요 (1~3분)."}
+    if path == "/api/schedule":
+        r = scheduler.build_schedule(body["plans"], body["channels"])
+        txt = ", ".join(f"{scheduler.track_name(*k.split(':'))} {n}건" for k, n in r.items())
+        return {"ok": True, "message": f"예약했습니다: {txt}"}
+    if path == "/api/schedule/clear":
+        before = db.one("SELECT COUNT(*) n FROM queue WHERE status IN ('scheduled','failed')")["n"]
+        scheduler.clear_schedule(body.get("channel"), body.get("version"))
+        after = db.one("SELECT COUNT(*) n FROM queue WHERE status IN ('scheduled','failed')")["n"]
+        name = " ".join(x for x in (scheduler.CHANNEL_NAME.get(body.get("channel"), ""),
+                                    db.VERSIONS.get(body.get("version"), "")) if x) or "전체"
+        db.log("info", f"{name} 예약 {before - after}건 해제")
+        return {"ok": True, "message": f"{name} 예약 {before - after}건을 해제했습니다. 발행 완료 기록은 그대로입니다."}
+    if path == "/api/schedule/cancel":
+        n = scheduler.cancel_items(body["items"])
+        return {"ok": True, "message": f"예약 {n}건을 해제했습니다." if n else "해제할 예약이 없습니다."}
+    if path == "/api/record/reset":
+        scheduler.reset_record(int(body["seq"]), body["channel"], body["version"])
+        return {"ok": True, "message": "발행 기록을 지웠습니다. 다시 예약할 수 있습니다. (게시물 자체는 지우지 않았습니다)"}
+    if path == "/api/run":
+        scheduler.set_running(bool(body["running"]))
+        return {"ok": True, "message": "자동 발행을 시작했습니다." if body["running"] else "자동 발행을 멈췄습니다."}
+    if path == "/api/mobile":
+        if remote:
+            raise PermissionError("휴대폰 연결 설정은 PC에서만 바꿀 수 있습니다.")
+        enabled = bool(body.get("enabled"))
+        internet = enabled and bool(body.get("internet"))
+        if internet:
+            config.update({"mobile": {"internet": True}})   # PIN 자릿수 검사를 위해 먼저 표시
+        try:
+            if body.get("pin"):
+                mobile.set_pin(str(body["pin"]))
+            m = config.load()["mobile"]
+            if internet and m.get("pin_len", 0) < mobile.INTERNET_PIN_LEN:
+                raise ValueError(f"밖에서도 접속하려면 PIN을 {mobile.INTERNET_PIN_LEN}자리 이상으로 새로 정해 주세요.")
+        except Exception:
+            config.update({"mobile": {"internet": False}})
+            raise
+        config.update({"mobile": {"enabled": enabled, "internet": internet}})
+        if not enabled:
+            mobile.stop_internet()
+            mobile.stop()
+            return {"ok": True, "message": "휴대폰 연결을 껐습니다." + (" PIN을 저장했습니다." if body.get("pin") else "")}
+        if mobile.running() and body.get("pin"):
+            mobile.stop()          # PIN이 바뀌면 다시 열어 기존 휴대폰 접속을 끊는다
+        link = mobile.start()
+        if internet:
+            mobile.start_internet()
+            return {"ok": True, "message": "밖에서 접속 주소를 만드는 중입니다 (처음엔 1~2분). 잠시 뒤 주소와 QR이 나타납니다."}
+        mobile.stop_internet()
+        return {"ok": True, "message": f"휴대폰 연결을 켰습니다: {link}"}
+    if path == "/api/update":
+        from . import updater
+        if "auto" in body:
+            config.update({"update": {"auto": bool(body["auto"])}})
+            return {"ok": True, "message": "자동 업데이트를 켰습니다." if body["auto"] else "자동 업데이트를 껐습니다."}
+        if updater.run_update(manual=True):
+            return {"ok": True, "message": f"새 버전 v{updater.status['latest']}을 설치합니다. 잠시 뒤 프로그램이 다시 켜집니다."}
+        if updater.status.get("error"):
+            raise RuntimeError(updater.status["error"])
+        return {"ok": True, "message": f"이미 최신 버전(v{VERSION})입니다."}
+    if path == "/api/notify":
+        if remote and "enabled" in body:
+            raise PermissionError("알림 켜기·끄기는 PC에서 해 주세요.")
+        if "enabled" in body:
+            config.update({"notify": {"enabled": bool(body["enabled"])}})
+        if body.get("test"):
+            notify.send("LAND3LAB 시험 알림", "휴대폰 알림이 잘 연결됐습니다. 문제가 생기면 이렇게 알려 드려요.", force=True)
+            return {"ok": True, "message": "시험 알림을 보냈습니다. 휴대폰 ntfy 앱을 확인하세요."}
+        return {"ok": True, "message": "휴대폰 알림을 켰습니다." if body.get("enabled") else "휴대폰 알림을 껐습니다."}
+    if path == "/api/mark_done":
+        db.mark_done_manually(int(body["seq"]), body["channel"], body["version"], body.get("url", ""))
+        scheduler.unpause_if_clear(body["channel"], body["version"])
+        return {"ok": True, "message": "완료로 표시했습니다. 다시 발행하지 않습니다."}
+    if path == "/api/repost":
+        dt = scheduler.repost(int(body["seq"]), body["channel"], body["version"], body["at"])
+        return {"ok": True, "message": f"{dt:%m/%d %H:%M}에 올리도록 예약했습니다. 자동 발행이 켜져 있어야 올라갑니다."}
+    if path == "/api/publish_now":
+        scheduler.publish_now(int(body["seq"]), body["channel"], body["version"])
+        return {"ok": True, "message": "지금 올리는 중입니다. 위쪽 안내에서 진행 상황을 볼 수 있습니다."}
+    if path == "/api/resume":
+        scheduler.resume(body["key"])
+        return {"ok": True, "message": "멈춤을 풀었습니다. 예약된 글은 시각에 맞춰 다시 올라갑니다."}
+    if path == "/api/retry":
+        scheduler.retry(int(body["seq"]), body["channel"], body["version"])
+        return {"ok": True, "message": "다시 예약했습니다. 1분 안에 발행을 시도합니다."}
+    raise NotFound(path)
+
+
+class Handler(BaseHTTPRequestHandler):
+    remote = False   # True: 휴대폰 입구 (PIN 로그인 필요)
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, payload, ctype="application/json; charset=utf-8", headers=None):
+        data = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except CLIENT_GONE:
+            pass   # 브라우저가 새로고침·창 닫기로 먼저 연결을 끊은 경우 (문제 아님)
+
+    def _session(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "l3s":
+                return v
+        return ""
+
+    def _login_page(self, err="", code=200):
+        html = LOGIN_PAGE.replace("__ERR__", err)
+        return self._send(code, html.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _remote_gate(self, method, path):
+        """휴대폰 입구: PIN으로 로그인해야 대시보드와 기능을 쓸 수 있다. 통과하면 None."""
+        if path in ("/manifest.webmanifest", "/icon.png", "/icon.svg"):
+            return None
+        if path == "/login" and method == "POST":
+            n = int(self.headers.get("Content-Length") or 0)
+            pin = parse_qs(self.rfile.read(n).decode("utf-8")).get("pin", [""])[0] if n else ""
+            try:
+                sid = mobile.check_pin(pin, self.client_address[0])
+            except PermissionError as e:
+                return self._login_page(str(e), 401)
+            self.send_response(303)
+            self.send_header("Location", "/")
+            secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+            self.send_header("Set-Cookie", f"l3s={sid}; Max-Age={mobile.SESSION_DAYS * 86400}; Path=/; "
+                                           f"HttpOnly; SameSite=Lax{secure}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+        if mobile.valid(self._session()):
+            return None
+        if path.startswith("/api/"):
+            return self._send(401, {"error": "PIN 로그인이 필요합니다. 화면을 새로고침해 주세요."})
+        return self._login_page()
+
+    def _route(self, method):
+        u = urlparse(self.path)
+        if self.remote and self._remote_gate(method, u.path) is not None:
+            return
+        if not u.path.startswith("/api/"):
+            name = "index.html" if u.path in ("/", "") else u.path.lstrip("/")
+            f = (WEB / name).resolve()
+            if not str(f).startswith(str(WEB.resolve())) or not f.is_file():
+                return self._send(404, {"error": "없음"})
+            ctype = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+            if f.suffix == ".webmanifest":
+                ctype = "application/manifest+json"
+            if ctype.startswith("text/") or ctype.endswith("javascript") or ctype.endswith("json"):
+                ctype += "; charset=utf-8"
+            data = f.read_bytes()
+            if f.name == "index.html":
+                data = data.replace(b"__APP_TOKEN__", TOKEN.encode())
+            return self._send(200, data, ctype)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if self.headers.get("X-App-Token") != TOKEN and q.get("token") != TOKEN:
+            return self._send(403, {"error": "대시보드 창에서만 사용할 수 있습니다. 창을 새로고침해 주세요."})
+        body = {}
+        if method == "POST":
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n else {}
+        try:
+            out = handle(method, u.path, q, body, remote=self.remote)
+            if isinstance(out, tuple) and out[0] == "file":
+                f = out[1]
+                return self._send(200, f.read_bytes(), mimetypes.guess_type(f.name)[0] or "image/jpeg")
+            if isinstance(out, tuple) and out[0] == "svg":
+                return self._send(200, out[1], "image/svg+xml")
+            self._send(200, out)
+        except NotFound:
+            self._send(404, {"error": "없는 기능입니다."})
+        except Exception as e:
+            db.log("error", f"{u.path}: {e}")
+            if not isinstance(e, EXPECTED_ERRORS) and type(e).__name__ not in QUIET:
+                db.log("debug", traceback.format_exc())
+            self._send(400, {"error": str(e)})
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+
+class RemoteHandler(Handler):
+    remote = True
+
+
+def serve(port, host="127.0.0.1", remote=False):
+    return QuietServer((host, port), RemoteHandler if remote else Handler)

@@ -1,0 +1,157 @@
+"""자동 업데이트.
+
+업데이트 주소(Vercel)의 manifest.json에 최신 버전과 파일 목록(경로·sha256)이 있다.
+새 버전이면 바뀐 파일만 받아 sha256을 확인하고, 프로그램 폴더에 덮어쓴 뒤 다시 시작한다.
+data 폴더(예약·발행 기록·로그인·설정)는 절대 건드리지 않는다. 발행 중에는 업데이트하지 않는다.
+"""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+from . import config, db
+
+DEFAULT_URL = "https://land3lab-update.vercel.app"
+# 두 번째 업데이트 주소 (GitHub 공개 저장소). 첫 주소가 안 되면 여기서 받는다.
+BACKUP_URL = "https://raw.githubusercontent.com/land3lab/land3lab-update/main"
+_active = {"url": None}
+CHECK_HOURS = 6
+# 업데이트로 바꿀 수 있는 파일 (그 밖의 경로는 manifest에 있어도 무시)
+ALLOWED_TOP = {"app", "selectors.json", "requirements.txt", "사용법.txt",
+               "01_INSTALL.cmd", "02_START.cmd", "03_AUTOSTART_ON.cmd", "04_AUTOSTART_OFF.cmd"}
+
+status = {"latest": None, "checked_at": None, "error": None, "notes": None, "updating": False}
+
+
+def _vkey(v):
+    return tuple(int(x) for x in str(v).split(".") if x.isdigit())
+
+
+def sources():
+    first = (config.load().get("update") or {}).get("url") or DEFAULT_URL
+    return [first] + [u for u in (DEFAULT_URL, BACKUP_URL) if u != first]
+
+
+def base_url():
+    return _active["url"] or sources()[0]
+
+
+def _get(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": "LAND3LAB-updater", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _safe_path(rel):
+    p = Path(rel)
+    if p.is_absolute() or ".." in p.parts or not p.parts or p.parts[0] not in ALLOWED_TOP:
+        return None
+    if p.parts[0] == "data":
+        return None
+    return config.ROOT / p
+
+
+def check():
+    """최신 버전 정보를 가져온다. 실패해도 프로그램은 그대로 동작."""
+    from .server import VERSION
+    errors, best = [], None
+    for url in sources():
+        try:
+            m = json.loads(_get(f"{url}/manifest.json?t={int(time.time())}"))
+        except Exception as e:
+            errors.append(f"{url.split('/')[2]}: {e}")
+            continue
+        if best is None or _vkey(m.get("version", "0")) > _vkey(best[1].get("version", "0")):
+            best = (url, m)
+    if best is None:
+        status.update(error="업데이트 확인 실패: " + " / ".join(errors), checked_at=db.now())
+        return None
+    _active["url"], m = best
+    status.update(latest=m.get("version"), notes=m.get("notes"), error=None, checked_at=db.now())
+    return m if _vkey(m.get("version", "0")) > _vkey(VERSION) else None
+
+
+def plan(manifest):
+    """바꿔야 할 파일 목록 [(대상 경로, sha256, 받을 주소)]."""
+    todo = []
+    for f in manifest.get("files", []):
+        dest = _safe_path(f["path"])
+        if dest is None:
+            continue
+        if dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest() == f["sha256"]:
+            continue
+        todo.append((dest, f["sha256"], f"{base_url()}/files/{f['sha256']}.bin"))
+    return todo
+
+
+def apply(manifest, say=lambda m: None):
+    """받기 → 전부 확인 → 한꺼번에 덮어쓰기. 하나라도 받기·확인에 실패하면 아무것도 바꾸지 않는다."""
+    todo = plan(manifest)
+    staged = []
+    for dest, sha, url in todo:
+        data = _get(url, timeout=60)
+        if hashlib.sha256(data).hexdigest() != sha:
+            raise RuntimeError(f"업데이트 파일이 손상되었습니다: {dest.name}")
+        staged.append((dest, data))
+    for dest, data in staged:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".new")
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    db.log("info", f"자동 업데이트: v{manifest['version']} 설치 (파일 {len(staged)}개)")
+    say(f"v{manifest['version']} 설치 완료 (파일 {len(staged)}개). 프로그램을 다시 시작합니다.")
+    return len(staged)
+
+
+def restart():
+    """02_START.cmd를 새로 실행한다. 02_START가 지금 프로그램을 끄고 새 버전으로 켠다."""
+    if os.name == "nt":
+        subprocess.Popen(["cmd", "/c", "start", "LAND3LAB", "/min", str(config.ROOT / "02_START.cmd")],
+                         cwd=str(config.ROOT), creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    else:
+        subprocess.Popen([sys.executable, "-m", "app.main", "--no-window"], cwd=str(config.ROOT))
+    threading.Timer(5, lambda: os._exit(0)).start()
+
+
+def run_update(manual=False):
+    """새 버전이 있으면 설치하고 다시 시작한다. 발행 중이면 다음 확인 때로 미룬다."""
+    from . import scheduler
+    m = check()
+    if not m:
+        return False
+    if scheduler.jobs.busy():
+        if manual:
+            raise RuntimeError("지금 발행 중이라 끝난 뒤에 업데이트합니다.")
+        return False
+    status["updating"] = True
+
+    def work(say):
+        try:
+            say(f"새 버전 v{m['version']}을 받는 중…")
+            apply(m, say)
+        finally:
+            status["updating"] = False
+        restart()
+    scheduler.jobs.start(f"자동 업데이트 v{m['version']}", work)
+    return True
+
+
+def loop(stop_event):
+    stop_event.wait(60)   # 켜고 1분 뒤 첫 확인
+    try:
+        from . import hosting
+        hosting.ensure_update_project()
+    except Exception as e:
+        db.log("warn", f"업데이트 주소 준비 실패 (발행에는 영향 없음): {e}")
+    while not stop_event.is_set():
+        try:
+            if (config.load().get("update") or {}).get("auto", True):
+                run_update()
+        except Exception as e:
+            status["error"] = str(e)
+        stop_event.wait(CHECK_HOURS * 3600)

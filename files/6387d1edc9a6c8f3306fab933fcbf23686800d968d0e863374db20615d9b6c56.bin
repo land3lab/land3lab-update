@@ -1,0 +1,278 @@
+"""사진 찾기.
+
+[연결 설정]에는 '서울50동네_이미지150장' 압축을 푼 폴더 하나만 넣으면 된다.
+  블로그: 01_강의용_가로/01_종로구_창신동.png
+  인스타: 02_인스타_정사각형_1x1/01_종로구_창신동.png
+원고에 적힌 경로가 있으면 그 파일을, 없으면 파일 이름 앞 번호로 찾는다.
+하위 폴더까지 모두 찾는다 (이전 버전은 하위 폴더를 보지 않아 사진이 빠졌다).
+"""
+import re
+from pathlib import Path
+
+EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+_NUM = re.compile(r"(\d+)")
+CHANNEL_DIR_HINTS = {
+    "naver": ("강의용", "가로", "blog", "블로그"),
+    "instagram": ("1x1", "정사각", "insta", "인스타"),
+}
+
+
+def clean(folder):
+    return Path(str(folder or "").strip().strip('"')) if folder else None
+
+
+def seq_of(path: Path):
+    m = _NUM.search(path.stem)
+    return int(m.group(1)) if m else None
+
+
+def _hint_of(name):
+    """폴더 이름이 어느 채널 전용 폴더인지. 세로형(9x16)은 쓰지 않는다."""
+    n = name.lower()
+    if "9x16" in n or "세로" in n:
+        return "vertical"
+    for ch, hints in CHANNEL_DIR_HINTS.items():
+        if any(h in n for h in hints):
+            return ch
+    return None
+
+
+def base_dir(root):
+    """사용자가 '01_강의용_가로'처럼 채널 폴더 하나를 넣었으면 그 상위 폴더를 기준으로 삼는다."""
+    root = clean(root)
+    if not root or not root.is_dir():
+        return None
+    if _hint_of(root.name) and any(_hint_of(p.name) for p in root.parent.iterdir() if p.is_dir() and p != root):
+        return root.parent
+    return root
+
+
+def channel_dir(root, channel):
+    """채널에 맞는 하위 폴더를 고른다. 다른 채널 전용 폴더의 사진은 절대 쓰지 않는다."""
+    base = base_dir(root)
+    if base is None:
+        return None
+    for sub in sorted(p for p in base.iterdir() if p.is_dir()):
+        if _hint_of(sub.name) == channel:
+            return sub
+    if _hint_of(base.name) not in (None, channel):
+        return None   # 예) 인스타 사진을 찾는데 가로(블로그) 폴더만 있는 경우
+    return base
+
+
+def index(folder, channel=None):
+    """{원고번호: [파일 경로...]}. channel을 주면 다른 채널 전용 폴더(가로·1x1·세로) 안의 사진은 뺀다."""
+    result = {}
+    folder = clean(folder)
+    if not folder or not folder.is_dir():
+        return result
+    for p in sorted(folder.rglob("*")):
+        if channel and any(_hint_of(part) not in (None, channel) for part in p.relative_to(folder).parts[:-1]):
+            continue
+        if p.suffix.lower() in EXTS and p.is_file():
+            s = seq_of(p)
+            if s is not None:
+                result.setdefault(s, []).append(p)
+    return result
+
+
+def find(root, channel, seq, rel_path=""):
+    base = base_dir(root)
+    if base is None:
+        return []
+    if rel_path:
+        direct = base / rel_path
+        if direct.is_file():
+            return [direct]
+    folder = channel_dir(base, channel)
+    if folder is None:
+        return []
+    if rel_path:
+        by_name = folder / Path(rel_path).name
+        if by_name.is_file():
+            return [by_name]
+    return index(folder, channel).get(seq, [])
+
+
+def summary(root, posts):
+    """posts: [(seq, rel_blog, rel_insta)]"""
+    root_ok = bool(clean(root)) and clean(root).is_dir()
+    out = {"folder_ok": root_ok, "total": len(posts), "naver": 0, "instagram": 0}
+    if not root_ok:
+        return out
+    for seq, rb, ri in posts:
+        out["naver"] += bool(find(root, "naver", seq, rb))
+        out["instagram"] += bool(find(root, "instagram", seq, ri))
+    return out
+
+
+# ───────── v4.0: 사진 폴더가 옮겨지거나 지워져도 발행이 멈추지 않게 ─────────
+import os
+import shutil
+import threading
+import urllib.request
+
+_lock = threading.Lock()
+_last_search = 0
+
+
+def current_root():
+    """화면 표시용 (검색 없이): 연결한 폴더, 없으면 프로그램 안 보관본."""
+    from . import config
+    root = config.load()["images"]["root"]
+    if usable(root):
+        return root
+    return str(backup_dir()) if usable(backup_dir()) else ""
+
+
+def backup_dir():
+    from . import config
+    return config.DATA_DIR / "photos"
+
+
+_PHOTO_NAME = re.compile(r"^(\d{1,2})_[^_]+_")   # 01_종로구_창신동.png 형식만 동네 사진으로 본다
+
+
+def _coverage(folder, channel):
+    """그 채널 폴더에 1~50번 동네 사진이 몇 번까지 있는지 (다른 사진 폴더를 잘못 고르지 않게)."""
+    try:
+        d = channel_dir(folder, channel)
+        if d is None or (channel == "naver" and d == base_dir(folder)):
+            return 0   # 블로그는 반드시 '가로' 전용 폴더가 있어야 한다
+        seqs = set()
+        for files in index(d, channel).values():
+            for f in files:
+                m = _PHOTO_NAME.match(f.name)
+                if m and 1 <= int(m.group(1)) <= 50:
+                    seqs.add(int(m.group(1)))
+        return len(seqs)
+    except OSError:
+        return 0
+
+
+def _count(folder, channel):
+    return _coverage(folder, channel)
+
+
+def usable(root):
+    """'01_종로구_창신동' 형식의 블로그 사진이 10장 이상 있는 폴더인가."""
+    return bool(clean(root)) and _coverage(root, "naver") >= 10
+
+
+def _candidates():
+    home = Path(os.environ.get("USERPROFILE") or Path.home())
+    names = ["Desktop", "바탕 화면", "바탕화면", "Documents", "문서", "Downloads", "다운로드", "Pictures", "사진"]
+    out = [home / n for n in names] + [home]
+    for od in sorted(home.glob("OneDrive*")):
+        out += [od / n for n in names] + [od]
+    from . import config
+    out += [config.ROOT, config.ROOT.parent]
+    for d in "CDEF":
+        out.append(Path(f"{d}:/"))
+    seen, res = set(), []
+    for p in out:
+        try:
+            if p.is_dir() and str(p).lower() not in seen:
+                seen.add(str(p).lower())
+                res.append(p)
+        except OSError:
+            pass
+    return res
+
+
+def search(max_depth=6, roots=None):
+    """PC에서 사진 폴더를 찾는다 ('01_강의용_가로'처럼 가로 전용 폴더에 01_구_동 형식 사진이 있는 곳).
+    1~50번이 가장 많이 들어 있는 곳을 고른다."""
+    best, best_n = None, 0
+    skip = {"windows", "program files", "program files (x86)", "programdata", "appdata", "$recycle.bin",
+            "node_modules", "naver_profile", "photos", "photos_web", "system volume information", "site-packages"}
+    for start in roots or _candidates():
+        stack = [(start, 0)]
+        while stack:
+            d, depth = stack.pop()
+            try:
+                subs = [p for p in d.iterdir() if p.is_dir()]
+            except OSError:
+                continue
+            if any(_hint_of(x.name) == "naver" for x in subs):
+                n = _coverage(d, "naver") * 2 + _coverage(d, "instagram")
+                if n > best_n:
+                    best, best_n = d, n
+            if depth < max_depth:
+                stack += [(x, depth + 1) for x in subs if x.name.lower() not in skip and not x.name.startswith(".")]
+    return best if best_n >= 20 else None
+
+
+def backup(root, say=None):
+    """블로그·인스타 사진을 프로그램 안(data/photos)에 복사해 둔다. 원래 폴더를 지워도 계속 쓸 수 있다."""
+    with _lock:
+        base, dest, copied = base_dir(root), backup_dir(), 0
+        if base is None or base == dest or not usable(base):
+            return 0
+        for old in (dest.iterdir() if dest.is_dir() else []):   # 예전에 잘못 복사된 다른 폴더는 지운다
+            if old.is_dir() and old.name not in {channel_dir(base, c).name for c in ("naver", "instagram")
+                                                  if channel_dir(base, c) is not None}:
+                shutil.rmtree(old, ignore_errors=True)
+        for ch in ("naver", "instagram"):
+            src = channel_dir(base, ch)
+            if src is None or src == base:
+                continue
+            for files in index(src, ch).values():
+                for f in files:
+                    if not _PHOTO_NAME.match(f.name):
+                        continue
+                    t = dest / src.name / f.relative_to(src)
+                    if not t.exists() or t.stat().st_size != f.stat().st_size:
+                        t.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(f, t)
+                        copied += 1
+        if copied and say:
+            say(f"사진 {copied}장을 프로그램 안(data/photos)에 보관했습니다.")
+        return copied
+
+
+def resolve_root():
+    """쓸 수 있는 사진 폴더를 돌려준다. 연결한 폴더 → 프로그램 안 보관본 → PC 검색 순서.
+    검색으로 찾으면 설정을 그 폴더로 바꾸고 보관본도 만든다."""
+    from . import config, db
+    root = config.load()["images"]["root"]
+    if usable(root):
+        return root
+    if usable(backup_dir()):
+        return str(backup_dir())
+    global _last_search
+    import time
+    if time.time() - _last_search < 600:   # PC 전체 검색은 10분에 한 번만
+        return ""
+    _last_search = time.time()
+    found = search()
+    if found:
+        config.update({"images": {"root": str(found)}})
+        db.log("info", f"사진 폴더가 바뀌어 PC에서 다시 찾았습니다: {found}")
+        threading.Thread(target=backup, args=(found,), daemon=True).start()
+        return str(found)
+    return ""   # 동네 사진 폴더가 아니면 쓰지 않는다 (다른 사진이 잘못 올라가지 않게)
+
+
+def hosted_fallback(seq):
+    """가로 사진을 끝내 못 찾으면, 인터넷에 올려 둔 인스타용 정사각형 사진을 내려받아 쓴다."""
+    from . import config
+    tpl = config.load()["instagram"].get("image_url_template") or ""
+    if not tpl:
+        return []
+    try:
+        url = tpl.format(seq=int(seq), name="", n=1)
+    except (KeyError, IndexError, ValueError):
+        return []
+    dest = config.DATA_DIR / "photos_web" / f"{int(seq):02d}.jpg"
+    try:
+        if not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "LAND3LAB"}),
+                                          timeout=30).read()
+            if len(data) < 1000:
+                return []
+            dest.write_bytes(data)
+        return [dest]
+    except Exception:
+        return []

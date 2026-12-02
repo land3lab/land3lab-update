@@ -1,0 +1,110 @@
+"""설정 파일 읽기/쓰기. 모든 파일은 UTF-8로 다룬다 (이전 버전의 한글 인코딩 오류 방지)."""
+import copy
+import json
+import threading
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "data"
+CONFIG_PATH = DATA_DIR / "config.json"
+SELECTORS_PATH = ROOT / "selectors.json"
+DB_PATH = DATA_DIR / "land3.db"
+BROWSER_PROFILE = DATA_DIR / "naver_profile"
+DIAG_DIR = DATA_DIR / "diagnostics"
+
+DEFAULTS = {
+    "port": 8765,
+    "naver": {
+        "blog_id": "ktma9028",
+        "category": "서울 재개발 동네 이야기",
+        "ai_label": True,          # 사진의 'AI 활용 설정' 켜기 시도 (확인 안 돼도 발행은 계속)
+        "photo_first": True,       # 제목 → 사진 → 본문 순서
+        "auto_publish": True,      # False면 입력까지만 하고 발행은 사람이 누름
+        "default_tags": "서울재개발,재개발,재건축",
+        "browser_channel": "msedge",  # 설치된 Edge 사용 (브라우저 별도 다운로드 불필요)
+    },
+    "instagram": {
+        "username": "land3lab",
+        "api_version": "v23.0",
+        "user_id": "",
+        "access_token": "",
+        "token_refreshed_at": "",
+        "image_url_template": "",   # 예: https://example.com/insta/{seq:02d}.jpg 또는 .../{name}.jpg
+        "default_hashtags": "#서울재개발 #재개발 #랜드3연구소",
+    },
+    "hosting": {   # 인스타 사진을 올리는 Vercel 프로젝트
+        "vercel_token": "",
+        "vercel_host": "",
+        "uploaded_at": "",
+        "count": 0,
+    },
+    "mobile": {    # 휴대폰에서 대시보드 열기 (같은 와이파이)
+        "enabled": False,
+        "port": 8766,
+        "pin_hash": "",
+        "salt": "",
+        "pin_len": 0,
+        "internet": False,   # 밖에서도 접속 (Cloudflare 터널)
+        "go_url": "",        # 고정 주소 (Vercel)
+    },
+    "update": {    # 자동 업데이트
+        "auto": True,
+        "url": "",   # 비우면 기본 주소 (https://land3lab-update.vercel.app)
+    },
+    "notify": {    # 휴대폰 알림 (ntfy 앱)
+        "enabled": False,
+        "topic": "",
+    },
+    "images": {
+        "root": "",   # '서울50동네_이미지150장' 압축을 푼 폴더
+    },
+    "schedule": {   # 버전별 마지막 예약 설정 (화면 기본값으로 사용)
+        "v1": {"start_seq": 1, "days": 50, "naver_time": "09:00", "insta_time": "18:00"},
+        "v2": {"start_seq": 1, "days": 50, "naver_time": "12:00", "insta_time": "20:00"},
+        "v3": {"start_seq": 1, "days": 50, "naver_time": "15:00", "insta_time": "21:00"},
+    },
+    "running": False,
+    "paused_channels": [],   # 멈춘 발행 목록. 예) "naver:v2"
+}
+
+_lock = threading.Lock()
+
+
+def _merge(base, override):
+    out = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load():
+    with _lock:
+        if CONFIG_PATH.exists():
+            try:
+                raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+            except json.JSONDecodeError:
+                raw = {}
+        else:
+            raw = {}
+        return _merge(DEFAULTS, raw)
+
+
+def save(cfg):
+    with _lock:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = CONFIG_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(CONFIG_PATH)
+
+
+def update(patch):
+    cfg = _merge(load(), patch)
+    save(cfg)
+    return cfg
+
+
+def selectors():
+    return json.loads(SELECTORS_PATH.read_text(encoding="utf-8-sig"))

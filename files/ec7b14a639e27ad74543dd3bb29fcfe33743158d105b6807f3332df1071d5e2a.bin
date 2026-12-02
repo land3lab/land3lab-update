@@ -1,0 +1,19 @@
+@echo off
+chcp 65001 >nul
+cd /d "%~dp0"
+title LAND3LAB - Auto Publisher (do not close, minimize)
+if not exist ".venv\Scripts\python.exe" (
+  echo Run 01_INSTALL.cmd first.
+  pause
+  exit /b 1
+)
+rem stop an older copy of this program that is still running (otherwise old code keeps serving)
+for /f "tokens=5" %%p in ('netstat -ano ^| findstr /c:"127.0.0.1:8765 "') do if not "%%p"=="0" (
+  echo Stopping previous LAND3LAB program ^(PID %%p^) ...
+  taskkill /f /pid %%p >nul 2>&1
+)
+taskkill /f /im land3lab-tunnel.exe >nul 2>&1
+rem install components added by updates
+".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r requirements.txt
+".venv\Scripts\python.exe" -m app.main
+if errorlevel 1 pause

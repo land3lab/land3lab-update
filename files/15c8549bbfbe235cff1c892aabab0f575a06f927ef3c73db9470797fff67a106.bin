@@ -1,0 +1,10 @@
+@echo off
+chcp 65001 >nul
+cd /d "%~dp0"
+set "LNK=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\LAND3LAB_Publisher.cmd"
+> "%LNK%" echo @echo off
+>> "%LNK%" echo cd /d "%~dp0"
+>> "%LNK%" echo start "LAND3LAB" /min ".venv\Scripts\python.exe" -m app.main --no-window
+echo Auto start is ON. The program starts minimized when Windows starts.
+echo To turn off, run 04_AUTOSTART_OFF.cmd
+pause

@@ -1,0 +1,97 @@
+"""LAND3LAB 자동 발행 프로그램 실행.
+
+python -m app.main            대시보드 열기
+python -m app.main --no-window 창 없이 실행 (자동 시작용)
+"""
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import webbrowser
+
+from . import config, db, importer, mobile, scheduler, server
+
+
+def open_window(url):
+    """Edge 앱 창으로 연다. 없으면 기본 브라우저."""
+    candidates = [shutil.which("msedge")]
+    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")):
+        if base:
+            candidates.append(os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe"))
+    for exe in candidates:
+        if exe and os.path.exists(exe):
+            subprocess.Popen([exe, f"--app={url}", "--window-size=1440,960"])
+            return
+    webbrowser.open(url)
+
+
+def keep_awake():
+    """프로그램이 켜져 있는 동안 Windows가 절전 모드로 들어가지 않게 한다 (화면은 꺼져도 됨).
+    절전에 들어가면 예약 발행도, 휴대폰 접속 주소도 끊기기 때문."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        return True
+    except Exception:
+        return False
+
+
+def main():
+    cfg = config.load()
+    config.save(cfg)  # 기본값이 채워진 설정 파일 생성
+    db.conn()
+    db.recover_interrupted()
+    if not db.one("SELECT 1 FROM posts LIMIT 1") and (config.ROOT / "content").is_dir():
+        r = importer.run(config.ROOT / "content")  # 처음 실행 시 원고 300편 자동 등록
+        print(f"원고 {r['added']}편을 등록했습니다.")
+    port = cfg["port"]
+    try:
+        httpd = server.serve(port)
+    except OSError:
+        # 이미 실행 중이면 창만 다시 연다
+        open_window(f"http://127.0.0.1:{port}")
+        return
+    server.identity()   # 프로그램 시작 시각 기록 (PC·휴대폰 화면에 같은 프로그램인지 표시)
+    if keep_awake():
+        print("이 프로그램이 켜져 있는 동안 PC가 절전 모드로 들어가지 않습니다.")
+    stop = threading.Event()
+    def photo_backup():   # 사진 폴더를 옮기거나 지워도 발행이 멈추지 않게 프로그램 안에 복사해 둔다
+        from . import images
+        try:
+            root = images.resolve_root()
+            if images.usable(root):
+                images.backup(root, print)
+        except Exception as e:
+            print(f"사진 보관 중 오류(발행에는 영향 없음): {e}")
+    threading.Thread(target=photo_backup, daemon=True).start()
+    threading.Thread(target=scheduler.loop, args=(stop,), daemon=True).start()
+    from . import updater
+    threading.Thread(target=updater.loop, args=(stop,), daemon=True).start()   # 자동 업데이트 확인
+    url = f"http://127.0.0.1:{port}"
+    print(f"LAND3LAB 대시보드 v{server.VERSION}: {url}")
+    print("이 창을 닫으면 자동 발행도 멈춥니다. 최소화해 두세요.")
+    if cfg["mobile"].get("enabled"):
+        try:
+            print(f"휴대폰 주소: {mobile.start()}")
+            if cfg["mobile"].get("internet"):
+                mobile.start_internet()
+                print("밖에서 접속 주소를 만드는 중… (대시보드 [연결 설정]에서 확인)")
+        except Exception as e:  # 휴대폰 입구가 안 열려도 PC 프로그램은 계속
+            print(f"휴대폰 연결을 열지 못했습니다: {e}")
+    if "--no-window" not in sys.argv:
+        open_window(url)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

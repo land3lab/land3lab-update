@@ -1,0 +1,436 @@
+"""예약 만들기(버전별 발행 목록), 자동 발행 실행."""
+import threading
+import time
+import traceback
+from datetime import datetime, timedelta
+
+from . import config, db, images, notify
+
+CHANNEL_NAME = {"naver": "네이버 블로그", "instagram": "인스타그램"}
+
+
+# ---------- 작업 실행기: 한 번에 하나씩 (브라우저 충돌 방지) ----------
+
+class Jobs:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.current = None      # {"name", "started", "messages": [...]}
+        self.last = None
+
+    def busy(self):
+        return self.current is not None
+
+    def start(self, name, fn, background=True):
+        if not self.lock.acquire(blocking=False):
+            raise RuntimeError(f"다른 작업이 진행 중입니다: {self.current['name'] if self.current else ''}")
+        self.current = {"name": name, "started": db.now(), "messages": [], "ok": None}
+
+        def say(msg):
+            self.current["messages"].append(f"{datetime.now():%H:%M:%S} {msg}")
+
+        def runner():
+            try:
+                result = fn(say)
+                self.current["ok"] = True
+                self.current["result"] = result
+            except Exception as e:  # 사용자에게 보여줄 이유를 남긴다
+                self.current["ok"] = False
+                self.current["error"] = str(e)
+                say(f"중단: {e}")
+                db.log("error", f"{name}: {e}")
+                if type(e).__name__ not in ("RuntimeError", "NaverError", "NeedLogin", "InstaError", "HostingError"):
+                    db.log("debug", traceback.format_exc())
+            finally:
+                self.last = self.current
+                self.current = None
+                self.lock.release()
+
+        if background:
+            threading.Thread(target=runner, daemon=True).start()
+        else:
+            runner()
+
+    def state(self):
+        return {"current": self.current, "last": self.last}
+
+
+jobs = Jobs()
+
+
+def _publisher(channel):
+    if channel == "naver":
+        from . import naver
+        return lambda seq, version, say: naver.run(
+            seq, version, mode="publish", log=_logger(seq, channel, version, say),
+            force=(db.get_queue(seq, channel, version) or {}).get("repost") == db.REPOST_FORCE)
+    from . import instagram
+    return lambda seq, version, say: instagram.publish(seq, version, log=_logger(seq, channel, version, say))
+
+
+def _logger(seq, channel, version, say):
+    tag = db.VERSIONS.get(version, "")
+
+    def f(msg):
+        say(msg)
+        db.log("info", f"{tag} {msg}".strip(), seq, channel)
+    return f
+
+
+def track(channel, version):
+    """발행 목록 하나 = 채널 × 버전. 예) naver:v2"""
+    return f"{channel}:{version}"
+
+
+def track_name(channel, version):
+    return f"{CHANNEL_NAME[channel]} {db.VERSIONS[version]}"
+
+
+# ---------- 예약 ----------
+
+def build_schedule(plans, channels):
+    """버전마다 따로 예약한다. 여러 버전을 동시에 넣을 수 있다.
+
+    plans: [{"version": "v1", "start_seq": 1, "days": 50, "start_date": "2026-10-23",
+             "naver_time": "09:00", "insta_time": "18:00"}, ...]
+    각 버전에서 start_seq번부터 아직 발행 안 된 원고를 하루 한 편씩 days일 동안 배치한다.
+    이미 발행한 원고(그 버전)는 건너뛰고, 그 버전의 기존 예약은 새 예약으로 바꾼다.
+    """
+    channels = [c for c in channels if c in db.CHANNELS]
+    if not channels:
+        raise ValueError("발행할 채널을 하나 이상 고르세요.")
+    if not plans:
+        raise ValueError("예약할 버전을 하나 이상 고르세요.")
+    checked = []
+    for p in plans:
+        v = p["version"]
+        if v not in db.VERSIONS:
+            raise ValueError("원고 버전을 확인해 주세요.")
+        days = int(p["days"])
+        if not 1 <= days <= 50:
+            raise ValueError(f"{db.VERSIONS[v]}: 예약 기간은 1일~50일 사이로 정해 주세요.")
+        try:
+            start = datetime.strptime(p["start_date"], "%Y-%m-%d")
+            times = {"naver": p["naver_time"], "instagram": p["insta_time"]}
+            for t in times.values():
+                datetime.strptime(t, "%H:%M")
+        except (ValueError, KeyError, TypeError):
+            raise ValueError(f"{db.VERSIONS[v]}: 날짜와 시각을 확인해 주세요.") from None
+        checked.append((v, int(p["start_seq"]), days, start, times, bool(p.get("repost")),
+                        p.get("include_skipped", True)))
+    # 같은 채널에 같은 시각이 겹치면 경고 (순서대로 하나씩 올리므로 동작은 함)
+    for ch in channels:
+        seen = {}
+        for v, _, _, _, times, _, _ in checked:
+            if times[ch] in seen:
+                db.log("warn", f"{CHANNEL_NAME[ch]}: {db.VERSIONS[seen[times[ch]]]}과 {db.VERSIONS[v]}의 발행 시각이 "
+                               f"같아 몇 분 간격으로 차례대로 올립니다.", channel=ch)
+            seen[times[ch]] = v
+
+    sched_cfg = config.load()["schedule"]
+    result = {}
+    for v, start_seq, days, start, times, repost, include_skipped in checked:
+        sched_cfg[v] = {"start_seq": start_seq, "days": days, "naver_time": times["naver"],
+                        "insta_time": times["instagram"]}
+        for ch in channels:
+            db.execute("UPDATE queue SET status='waiting', scheduled_at=NULL "
+                       "WHERE channel=? AND version=? AND status IN ('scheduled','failed')", (ch, v))
+            # repost: 이미 올린 글(완료)도 포함해서 번호 순서대로 다시 올린다
+            states = "('waiting','done')" if repost else "('waiting')"
+            pending = db.rows(f"SELECT seq, status FROM queue WHERE channel=? AND version=? AND seq>=? "
+                              f"AND status IN {states} ORDER BY seq", (ch, v, start_seq))
+            if include_skipped:
+                # 시작 번호보다 앞인데 아직 안 올린 글(전에 예약됐다 밀린 글 등)을 대기로 남기지 않고 먼저 올린다
+                before = db.rows("SELECT seq, status FROM queue WHERE channel=? AND version=? AND seq<? "
+                                 "AND status='waiting' AND seq > COALESCE((SELECT MIN(seq) FROM queue q2 "
+                                 "WHERE q2.channel=queue.channel AND q2.version=queue.version AND q2.status='done'), 999) "
+                                 "ORDER BY seq", (ch, v, start_seq))
+                pending = before + pending
+            pending = pending[:days]
+            hh, mm = map(int, times[ch].split(":"))
+            for i, r in enumerate(pending):
+                at = (start + timedelta(days=i)).replace(hour=hh, minute=mm).strftime("%Y-%m-%d %H:%M:%S")
+                if r["status"] == db.DONE:
+                    db.set_repost(r["seq"], ch, v, at)
+                else:
+                    db.mark(r["seq"], ch, v, db.SCHEDULED, scheduled_at=at, error=None, repost=0)
+            result[track(ch, v)] = len(pending)
+            unpause_if_clear(ch, v)
+            db.log("info", f"{db.VERSIONS[v]} 예약 {len(pending)}건 ({start_seq}번부터, {days}일, "
+                           f"{start:%m/%d}부터 매일 {times[ch]})", channel=ch)
+    config.update({"schedule": sched_cfg})
+    return result
+
+
+def clear_schedule(channel=None, version=None):
+    sql = "UPDATE queue SET status='waiting', scheduled_at=NULL WHERE status IN ('scheduled','failed')"
+    args = []
+    if channel:
+        sql += " AND channel=?"
+        args.append(channel)
+    if version:
+        sql += " AND version=?"
+        args.append(version)
+    db.execute(sql, args)
+
+
+def cancel_items(items):
+    """골라서 예약 해제. 예약·실패 상태만 '대기'로 돌린다 (발행 완료 기록은 건드리지 않음)."""
+    n = 0
+    for it in items:
+        ch, v, seq = it["channel"], it["version"], int(it["seq"])
+        if ch not in db.CHANNELS or v not in db.VERSIONS:
+            raise ValueError("채널·버전을 확인해 주세요.")
+        n += db.execute("UPDATE queue SET status='waiting', scheduled_at=NULL, error=NULL "
+                        "WHERE seq=? AND channel=? AND version=? AND status IN ('scheduled','failed')",
+                        (seq, ch, v)).rowcount
+    if n:
+        db.log("info", f"예약 {n}건 해제")
+    return n
+
+
+def reset_record(seq, channel, version):
+    """발행 완료 기록을 지워 다시 예약할 수 있게 한다 (블로그에서 글을 지운 경우 등).
+    실제 게시물은 지우지 않는다."""
+    q = db.get_queue(seq, channel, version)
+    if not q or q["status"] != db.DONE:
+        raise RuntimeError("발행 완료된 원고만 기록을 지울 수 있습니다.")
+    db.mark(seq, channel, version, db.WAITING, done_at=None, url=None, scheduled_at=None, error=None)
+    db.log("warn", f"{db.VERSIONS[version]} 발행 기록 삭제 (이전 주소: {q['url'] or '없음'})", seq, channel)
+
+
+def can_start():
+    if not db.one("SELECT 1 FROM queue WHERE status='scheduled' LIMIT 1"):
+        return False, "예약된 원고가 없습니다. 먼저 [예약 설정]을 해 주세요."
+    return True, ""
+
+
+def set_running(on):
+    if on:
+        ok, why = can_start()
+        if not ok:
+            raise RuntimeError(why)
+        config.update({"running": True, "paused_channels": []})
+        db.log("info", "자동 발행 시작")
+    else:
+        config.update({"running": False})
+        db.log("info", "자동 발행 일시정지")
+
+
+def repost(seq, channel, version, at):
+    """글 한 편을 정한 시각에 올리기. 대기·예약·실패 글이면 그 시각으로 예약하고,
+    이미 올린 글이면 다시 올린다 (블로그에서 지웠거나 다시 올리고 싶을 때)."""
+    try:
+        dt = datetime.strptime(at.strip().replace("T", " ")[:16], "%Y-%m-%d %H:%M")
+    except ValueError:
+        raise ValueError("날짜·시각을 2026-10-27 15:30 형식으로 넣어 주세요.") from None
+    q = db.get_queue(seq, channel, version)
+    if not q:
+        raise ValueError("원고를 찾지 못했습니다.")
+    if q["status"] == db.RUNNING:
+        raise RuntimeError("지금 발행 중인 글입니다. 끝난 뒤에 다시 시도해 주세요.")
+    db.set_repost(seq, channel, version, dt.strftime("%Y-%m-%d %H:%M:%S"))
+    unpause_if_clear(channel, version)
+    return dt
+
+
+def resume(key):
+    """멈춘 발행 목록 풀기. key: 'naver:v1'(한 목록) 또는 'naver'(채널 전체)."""
+    paused = [t for t in config.load()["paused_channels"] if t != key]
+    config.update({"paused_channels": paused})
+    db.log("info", f"멈춤 풀기: {key}")
+
+
+def unpause_if_clear(channel, version):
+    """그 목록에 확인할 글(실패)이 더 없으면 멈춤을 푼다."""
+    left = db.one("SELECT COUNT(*) n FROM queue WHERE channel=? AND version=? AND status='failed'", (channel, version))["n"]
+    if not left:
+        paused = [t for t in config.load()["paused_channels"] if t != track(channel, version)]
+        config.update({"paused_channels": paused})
+
+
+def retry(seq, channel, version):
+    q = db.get_queue(seq, channel, version)
+    if not q or q["status"] != db.FAILED:
+        raise RuntimeError("실패·확인 필요 원고만 다시 시도할 수 있습니다.")
+    db.mark(seq, channel, version, db.SCHEDULED, scheduled_at=db.now(), error=None)
+    paused = [t for t in config.load()["paused_channels"] if t not in (track(channel, version), channel)]
+    config.update({"paused_channels": paused})
+
+
+RETRY_MINUTES = 30
+MAX_ATTEMPTS = 2   # 이만큼 연속 실패하면 그 목록을 멈춘다
+
+
+def _on_failure(seq, ch, v, e, now):
+    q = db.get_queue(seq, ch, v) or {}
+    attempts = (q.get("attempts") or 0) + 1
+    whole = type(e).__name__ == "NeedLogin"
+    if not whole and attempts < MAX_ATTEMPTS:
+        # 일시적인 오류일 수 있으니 30분 뒤 한 번 더 (블로그는 같은 제목이 이미 있으면 다시 올리지 않음)
+        at = ((now or datetime.now()) + timedelta(minutes=RETRY_MINUTES)).strftime("%Y-%m-%d %H:%M:%S")
+        db.mark(seq, ch, v, db.SCHEDULED, scheduled_at=at, error=f"1회 실패, {RETRY_MINUTES}분 뒤 다시 시도: {e}",
+                attempts=attempts, repost=q.get("repost") or db.REPOST_MANUAL)
+        db.log("warn", f"{track_name(ch, v)} 실패, {RETRY_MINUTES}분 뒤 자동으로 다시 시도합니다: {e}", seq, ch)
+        notify.send(f"발행 실패 · {RETRY_MINUTES}분 뒤 자동 재시도", f"{seq}번 {track_name(ch, v)}\n{e}")
+        return
+    db.mark(seq, ch, v, db.FAILED, error=str(e), attempts=attempts)
+    # 로그인 풀림·보호조치는 다른 버전도 똑같이 막히므로 그 채널 전체를 멈춘다
+    paused = sorted(set(config.load()["paused_channels"]) | {ch if whole else track(ch, v)})
+    config.update({"paused_channels": paused})
+    who = CHANNEL_NAME[ch] + " 전체" if whole else track_name(ch, v)
+    db.log("error", f"{who} 자동 발행을 멈췄습니다: {e}", seq, ch)
+    notify.send(f"⛔ {who} 발행 멈춤", f"{seq}번: {e}\n" + ("PC에서 네이버 로그인·보호조치를 확인해 주세요." if whole else
+                "대시보드에서 [지금 올리기] 또는 [멈춤 풀기]를 눌러 주세요."), urgent=True)
+
+
+def requeue_failed(ch, v):
+    """실패한 글을 그 목록 예약 맨 뒤에 하루 한 편씩 다시 붙인다 (대기로 남지 않게)."""
+    failed = db.rows("SELECT seq FROM queue WHERE channel=? AND version=? AND status='failed' ORDER BY seq", (ch, v))
+    if not failed:
+        return 0
+    last = db.one("SELECT MAX(scheduled_at) m FROM queue WHERE channel=? AND version=? AND status='scheduled'",
+                  (ch, v))["m"]
+    t = (config.load()["schedule"].get(v) or {}).get("naver_time" if ch == "naver" else "insta_time") or "09:00"
+    hh, mm = map(int, t.split(":"))
+    day = (datetime.strptime(last, "%Y-%m-%d %H:%M:%S") if last else datetime.now()) + timedelta(days=1)
+    for r in failed:
+        at = day.replace(hour=hh, minute=mm, second=0)
+        db.mark(r["seq"], ch, v, db.SCHEDULED, scheduled_at=at.strftime("%Y-%m-%d %H:%M:%S"), attempts=0)
+        day += timedelta(days=1)
+    db.log("info", f"{track_name(ch, v)}: 실패했던 글 {len(failed)}건을 예약 맨 뒤에 다시 붙였습니다.", channel=ch)
+    return len(failed)
+
+
+def _on_success(ch, v):
+    """한 편이라도 성공하면 그 목록(과 채널 전체 멈춤)을 풀고, 실패했던 글은 뒤에 다시 예약한다."""
+    paused = config.load()["paused_channels"]
+    if track(ch, v) in paused or ch in paused:
+        config.update({"paused_channels": [t for t in paused if t not in (track(ch, v), ch)]})
+        db.log("info", f"{track_name(ch, v)} 발행이 성공해 멈춤을 풀었습니다. 예약대로 계속 진행합니다.", channel=ch)
+        notify.send(f"✅ {track_name(ch, v)} 다시 진행", "발행이 성공해 멈춤을 풀었습니다. 예약대로 계속 올립니다.")
+    requeue_failed(ch, v)
+
+
+def _start_item(seq, ch, v, pub, now, background=True, label="자동 발행"):
+    def work(say):
+        db.mark(seq, ch, v, db.RUNNING)
+        try:
+            url = pub(seq, v, say)
+        except Exception as e:
+            _on_failure(seq, ch, v, e, now)
+            raise
+        db.mark(seq, ch, v, db.DONE, done_at=(now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S"),
+                url=url, error=None, repost=0, attempts=0)
+        _on_success(ch, v)
+        return url
+
+    jobs.start(f"{track_name(ch, v)} {label} ({seq}번)", work, background=background)
+
+
+def publish_now(seq, channel, version, publisher=None):
+    """[지금 올리기]: 예약 시각·하루 한 편 제한·자동 발행 켜짐과 상관없이 바로 발행한다."""
+    q = db.get_queue(seq, channel, version)
+    if not q:
+        raise ValueError("원고를 찾지 못했습니다.")
+    if q["status"] == db.RUNNING:
+        raise RuntimeError("이미 발행 중입니다.")
+    if jobs.busy():
+        raise RuntimeError(f"다른 작업이 진행 중입니다: {jobs.current['name']}. 끝난 뒤에 다시 눌러 주세요.")
+    if q["status"] == db.DONE:
+        db.set_repost(seq, channel, version, db.now())   # 이미 올린 글 → 다시 올리기
+    else:
+        db.mark(seq, channel, version, db.SCHEDULED, scheduled_at=db.now(), error=None, repost=db.REPOST_MANUAL)
+    paused = [t for t in config.load()["paused_channels"] if t not in (track(channel, version), channel)]
+    config.update({"paused_channels": paused})
+    db.log("info", f"{track_name(channel, version)} 지금 올리기", seq, channel)
+    _start_item(seq, channel, version, publisher or _publisher(channel), None,
+                background=publisher is None, label="지금 올리기")
+
+
+def reflow(ch, v, today):
+    """하루 한 편이 이미 올라간 날에 밀린 예약이 있으면, 남은 예약을 다음 날부터 하루씩 뒤로 옮긴다.
+    (PC가 꺼져 있다 켜졌을 때 자정에 몰려 올라가지 않고, 화면에 보이는 날짜도 실제와 같게)"""
+    items = db.rows("SELECT seq, scheduled_at FROM queue WHERE channel=? AND version=? AND status='scheduled' "
+                    "AND repost=0 ORDER BY scheduled_at, seq", (ch, v))
+    day = datetime.strptime(today, "%Y-%m-%d") + timedelta(days=1)
+    moved = 0
+    for it in items:
+        at = datetime.strptime(it["scheduled_at"], "%Y-%m-%d %H:%M:%S")
+        if at.date() < day.date():
+            new = day.replace(hour=at.hour, minute=at.minute, second=0)
+            db.execute("UPDATE queue SET scheduled_at=? WHERE seq=? AND channel=? AND version=?",
+                       (new.strftime("%Y-%m-%d %H:%M:%S"), it["seq"], ch, v))
+            moved += 1
+            day = new + timedelta(days=1)
+        else:
+            day = at + timedelta(days=1)
+    if moved:
+        db.log("info", f"{track_name(ch, v)}: 오늘은 이미 1편을 올려 남은 예약 {moved}건을 하루씩 뒤로 옮겼습니다.", channel=ch)
+    return moved
+
+
+def tick(now=None, publisher=None):
+    """예약 시간이 된 원고를 하나 발행한다.
+    발행 목록(채널×버전)마다 하루 한 편까지만 올린다 — PC가 꺼져 밀린 경우에도 몰아서 올리지 않고,
+    남은 예약은 하루씩 뒤로 옮긴다. 직접 시각을 정한 글·다시 올리기는 이 제한을 받지 않는다.
+    실패하면 그 발행 목록만 멈추고 알린다. 다른 버전·채널은 계속 진행한다."""
+    cfg = config.load()
+    if not cfg["running"] or jobs.busy():
+        return None
+    now = now or datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    for item in db.due_items(now.strftime("%Y-%m-%d %H:%M:%S")):
+        ch, seq, v = item["channel"], item["seq"], item["version"]
+        if track(ch, v) in cfg["paused_channels"] or ch in cfg["paused_channels"]:
+            continue
+        if db.done_today(ch, v, today) and not item.get("repost"):
+            reflow(ch, v, today)
+            continue
+        if db.is_done(seq, ch, v):  # 중복 방지
+            continue
+        _start_item(seq, ch, v, publisher or _publisher(ch), now, background=publisher is None)
+        return (seq, ch, v)
+    return None
+
+
+PHOTO_ERR = "사진을 찾지 못했"
+
+
+def heal_photo_failures(now=None):
+    """사진을 못 찾아 멈춘 블로그 글을 사진을 다시 찾으면(또는 대체 사진이 있으면) 자동으로 다시 예약한다.
+    목록마다 1시간씩 간격을 두고, 하루 한 편 제한은 그대로 지킨다."""
+    rows = db.rows("SELECT seq, version FROM queue WHERE channel='naver' AND status='failed' AND error LIKE ? "
+                   "ORDER BY version, seq", (f"%{PHOTO_ERR}%",))
+    if not rows:
+        return 0
+    root = images.resolve_root()
+    ok = [r for r in rows if images.find(root, "naver", r["seq"]) or images.hosted_fallback(r["seq"])]
+    if not ok:
+        return 0
+    now = now or datetime.now()
+    paused = config.load()["paused_channels"]
+    for i, r in enumerate(ok):
+        at = (now + timedelta(minutes=2 + 60 * i)).strftime("%Y-%m-%d %H:%M:%S")
+        db.mark(r["seq"], "naver", r["version"], db.SCHEDULED, scheduled_at=at, error=None, attempts=0)
+        paused = [t for t in paused if t != track("naver", r["version"])]
+    config.update({"paused_channels": paused})
+    msg = ", ".join(f"{r['seq']}번 {db.VERSIONS.get(r['version'], r['version'])}" for r in ok)
+    db.log("info", f"사진 문제로 멈췄던 블로그 글을 자동으로 다시 예약했습니다: {msg} (1시간 간격)", channel="naver")
+    notify.send("✅ 블로그 자동으로 다시 진행", f"사진을 다시 찾아 멈췄던 글을 다시 예약했어요.\n{msg} · 1시간 간격")
+    return len(ok)
+
+
+def loop(stop_event):
+    last_heal = 0
+    while not stop_event.is_set():
+        try:
+            if time.time() - last_heal > 600 and not jobs.busy():
+                last_heal = time.time()
+                heal_photo_failures()
+        except Exception as e:
+            db.log("error", f"사진 문제 자동 해결 중 오류: {e}")
+        try:
+            tick()
+        except Exception as e:
+            db.log("error", f"예약 확인 중 오류: {e}")
+        stop_event.wait(30)
